@@ -20,4 +20,5 @@ test {
     _ = @import("apps.zig");
     _ = @import("folder.zig");
     _ = @import("state.zig");
+    _ = @import("ops.zig");
 }
