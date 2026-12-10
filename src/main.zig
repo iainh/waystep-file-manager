@@ -21,4 +21,5 @@ test {
     _ = @import("folder.zig");
     _ = @import("state.zig");
     _ = @import("ops.zig");
+    _ = @import("style.zig");
 }

@@ -1,0 +1,173 @@
+//! The look the file manager shares with WayStep: the WINGs system fonts
+//! from WMGLOBAL, and the menus' textures, colours and fonts from the
+//! WindowMaker domain, read as WayStep reads them (the user's file over
+//! the installed global one), so its menus look like WayStep's own.
+
+const std = @import("std");
+const toolkit = @import("toolkit");
+const build_options = @import("build_options");
+const wings = toolkit.wings;
+const font = toolkit.font;
+const raster = toolkit.raster;
+const proplist = toolkit.proplist;
+const Theme = toolkit.theme.Theme;
+
+const gpa = std.heap.c_allocator;
+
+pub const Rgb = wings.Rgb;
+
+pub const Style = struct {
+    lib: *font.Library,
+    scr: wings.Screen,
+    small_font: *font.WMFont,
+    big_font: *font.WMFont,
+    theme: Theme,
+    menu_title_font: *font.WMFont,
+    menu_font: *font.WMFont,
+    /// Rendered menu textures by size, so menus do not render gradients
+    /// on every repaint.
+    textures: std.ArrayList(struct { w: u32, h: u32, title: bool, img: *raster.Image }) = .empty,
+
+    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) !*Style {
+        toolkit.proplist.setCaseSensitive(false);
+        const s = try gpa.create(Style);
+        s.lib = try gpa.create(font.Library);
+        s.lib.* = try font.Library.init(gpa, .{});
+        const conf = confDir(env);
+        s.scr = try wings.Screen.init(s.lib, fontConfig(io, env, home, conf));
+        s.small_font = s.scr.systemFontOfSize(@max(9, s.scr.config.default_font_size - 2)) catch s.scr.normal_font.retain();
+        s.big_font = s.scr.boldSystemFontOfSize(s.scr.config.default_font_size + 4) catch s.scr.bold_font.retain();
+        s.theme = loadTheme(io, env, home, conf) catch try Theme.initDefaults(gpa);
+        s.menu_title_font = (s.lib.createFont(s.theme.menu_title_font) catch null) orelse s.scr.bold_font.retain();
+        s.menu_font = (s.lib.createFont(s.theme.menu_text_font) catch null) orelse s.scr.normal_font.retain();
+        s.textures = .empty;
+        return s;
+    }
+
+    pub fn normal(s: *const Style) *font.WMFont {
+        return s.scr.normal_font;
+    }
+
+    pub fn bold(s: *const Style) *font.WMFont {
+        return s.scr.bold_font;
+    }
+
+    /// The menu text or title texture rendered at w x h.
+    pub fn menuTexture(s: *Style, w: u32, h: u32, title: bool) ?*raster.Image {
+        if (w == 0 or h == 0) return null;
+        for (s.textures.items) |t| if (t.w == w and t.h == h and t.title == title) return t.img;
+        const tex = if (title) &s.theme.menu_title_texture else &s.theme.menu_text_texture;
+        const img = tex.render(gpa, w, h, if (title) .raised else .menu_entry) catch return null;
+        if (s.textures.items.len > 32) {
+            const old = s.textures.orderedRemove(0);
+            old.img.release();
+        }
+        s.textures.append(gpa, .{ .w = w, .h = h, .title = title, .img = img }) catch {
+            img.release();
+            return null;
+        };
+        return img;
+    }
+
+    pub fn rgb(col: toolkit.theme.Color) Rgb {
+        const c8 = col.rgb8();
+        return .{ .r = c8.red, .g = c8.green, .b = c8.blue };
+    }
+};
+
+/// WayStep's global defaults: $WAYSTEP_PKGCONFDIR, the build's, else
+/// /etc/waystep.
+fn confDir(env: *const std.process.Environ.Map) []const u8 {
+    if (env.get("WAYSTEP_PKGCONFDIR")) |d| return d;
+    if (toolkit.tools.common.exists(gpa, build_options.pkgconfdir)) return build_options.pkgconfdir;
+    return "/etc/waystep";
+}
+
+fn dataDir(env: *const std.process.Environ.Map) []const u8 {
+    if (env.get("WAYSTEP_PKGDATADIR")) |d| return d;
+    if (toolkit.tools.common.exists(gpa, build_options.pkgdatadir)) return build_options.pkgdatadir;
+    return "/usr/share/waystep";
+}
+
+/// A key of a domain: the user's value, else the global one.
+fn readKey(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8, domain: []const u8, key: []const u8) ?*proplist.PropList {
+    const user = toolkit.xdg_paths.userDefaultsPath(gpa, env, home, domain) catch return null;
+    defer gpa.free(user);
+    const global = toolkit.xdg_paths.globalDefaultsPath(gpa, env, conf, domain) catch return null;
+    defer gpa.free(global);
+    for ([_][]const u8{ user, global }) |path| {
+        const d = proplist.parseFile(gpa, io, .cwd(), path, null) catch continue;
+        defer d.release();
+        if (!d.isDictionary()) continue;
+        if (d.getStr(key)) |v| return v.retain();
+    }
+    return null;
+}
+
+/// WINGs' SystemFont, BoldSystemFont and DefaultFontSize from WMGLOBAL.
+fn fontConfig(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) wings.FontConfig {
+    var cfg: wings.FontConfig = .{};
+    if (readKey(io, env, home, conf, "WMGLOBAL", "SystemFont")) |v| {
+        defer v.release();
+        if (v.getString()) |s| cfg.system_font = gpa.dupe(u8, s) catch cfg.system_font;
+    }
+    if (readKey(io, env, home, conf, "WMGLOBAL", "BoldSystemFont")) |v| {
+        defer v.release();
+        if (v.getString()) |s| cfg.bold_system_font = gpa.dupe(u8, s) catch cfg.bold_system_font;
+    }
+    if (readKey(io, env, home, conf, "WMGLOBAL", "DefaultFontSize")) |v| {
+        defer v.release();
+        if (v.getString()) |s| if (std.fmt.parseInt(i32, s, 10)) |n| {
+            if (n > 0) cfg.default_font_size = n;
+        } else |_| {};
+    }
+    return cfg;
+}
+
+fn ignoreWarning(_: []const u8) void {}
+
+const Loader = struct {
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    home: []const u8,
+    paths: []const u8,
+
+    fn load(ctx: ?*anyopaque, alloc: std.mem.Allocator, file: []const u8) ?*raster.Image {
+        const l: *const Loader = @ptrCast(@alignCast(ctx));
+        const found = (toolkit.tools.common.findFile(gpa, l.env, l.home, l.paths, file) catch return null) orelse return null;
+        defer gpa.free(found);
+        const z = gpa.dupeSentinel(u8, found, 0) catch return null;
+        defer gpa.free(z);
+        return raster.loadImage(alloc, z, .{}) catch null;
+    }
+};
+
+/// The WindowMaker domain's look.
+fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) !Theme {
+    const user = try toolkit.xdg_paths.userDefaultsPath(gpa, env, home, "WindowMaker");
+    defer gpa.free(user);
+    const global = try toolkit.xdg_paths.globalDefaultsPath(gpa, env, conf, "WindowMaker");
+    defer gpa.free(global);
+    var d = try toolkit.defaults.Defaults.load(gpa, io, .{
+        .screen_width = 1920,
+        .screen_height = 1080,
+        .pkgdatadir = dataDir(env),
+        .warn = ignoreWarning,
+    }, global, user);
+    defer d.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    const ctx: toolkit.tools.common.Ctx = .{
+        .gpa = gpa,
+        .io = io,
+        .env = env,
+        .prog = "",
+        .out = &discard.writer,
+        .err = &discard.writer,
+        .pkgconfdir = conf,
+        .version = "",
+    };
+    const pp = if (d.dictionary) |dict| dict.getStr("PixmapPath") else null;
+    const paths = toolkit.tools.common.pixmapSearchPath(&ctx, pp) catch "";
+    var loader: Loader = .{ .io = io, .env = env, .home = home, .paths = paths };
+    return Theme.fromDefaults(gpa, &d, .{ .ctx = &loader, .load = Loader.load });
+}
