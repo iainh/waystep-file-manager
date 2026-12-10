@@ -244,6 +244,8 @@ pub const Job = struct {
             if (j.kind == .move and same) continue;
             if (j.kind == .duplicate or (same and j.kind == .copy)) {
                 dst = uniqueName(&dbuf, dir, base, " copy");
+            } else if (same and j.kind == .link) {
+                dst = uniqueName(&dbuf, dir, base, " link");
             } else if (exists(dst)) {
                 const ans = j.ask(dst, isDirectory(dst));
                 switch (ans) {

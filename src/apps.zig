@@ -103,6 +103,31 @@ pub const Apps = struct {
         }
     }
 
+    /// The application with the desktop file ID `id`.
+    pub fn find(a: *Apps, id: []const u8) ?*App {
+        a.load();
+        return &a.list.items[a.byId(id) orelse return null];
+    }
+
+    /// Makes `id` the default application for `mime` in the user's
+    /// mimeapps.list, which every desktop reads.
+    pub fn setDefault(a: *Apps, mime: []const u8, id: []const u8) void {
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const cfg = if (a.env.get("XDG_CONFIG_HOME")) |x| (if (x.len > 0 and x[0] == '/') x else null) else null;
+        const file = (if (cfg) |x| std.fmt.bufPrint(&pb, "{s}/mimeapps.list", .{x}) else std.fmt.bufPrint(&pb, "{s}/.config/mimeapps.list", .{a.home})) catch return;
+        const old = std.Io.Dir.cwd().readFileAlloc(a.io, file, gpa, .limited(1 << 20)) catch gpa.dupe(u8, "") catch return;
+        defer gpa.free(old);
+        const new = withDefault(gpa, old, mime, id) catch return;
+        defer gpa.free(new);
+        const dir = std.fs.path.dirname(file) orelse return;
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        @import("state.zig").makePath(std.fmt.bufPrintSentinel(&db, "{s}", .{dir}, 0) catch return);
+        std.Io.Dir.cwd().writeFile(a.io, .{ .sub_path = file, .data = new }) catch |e| log.info("cannot write {s}: {t}", .{ file, e });
+        // Read the lists again when next asked.
+        a.arena.deinit();
+        a.* = .init(a.io, a.env, a.home);
+    }
+
     fn byId(a: *Apps, id: []const u8) ?usize {
         for (a.list.items, 0..) |app, i| if (std.mem.eql(u8, app.id, id)) return i;
         return null;
@@ -223,6 +248,49 @@ fn lineage(db: *const mime_mod.Db, mime: []const u8, buf: *[16][]const u8) [][]c
     return buf[0..n];
 }
 
+/// mimeapps.list `data` with `id` as the default for `mime`: the key of
+/// [Default Applications] replaced, or added to the group, which is added
+/// when missing. Everything else is kept as it is.
+pub fn withDefault(alloc: std.mem.Allocator, data: []const u8, mime: []const u8, id: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    const group = "Default Applications";
+    var in_group = false;
+    var done = false;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    var first = true;
+    while (lines.next()) |raw| {
+        if (!first) try out.append(alloc, '\n');
+        first = false;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len > 0 and line[0] == '[') {
+            if (in_group and !done) {
+                try out.print(alloc, "{s}={s};\n", .{ mime, id });
+                done = true;
+            }
+            in_group = std.mem.eql(u8, line, "[" ++ group ++ "]");
+        } else if (in_group and !done) if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, line[0..eq], " "), mime)) {
+                try out.print(alloc, "{s}={s};", .{ mime, id });
+                done = true;
+                continue;
+            }
+        };
+        try out.appendSlice(alloc, raw);
+    }
+    if (!done) {
+        if (in_group) {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(alloc, '\n');
+        } else {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(alloc, '\n');
+            if (out.items.len > 0) try out.append(alloc, '\n');
+            try out.appendSlice(alloc, "[" ++ group ++ "]\n");
+        }
+        try out.print(alloc, "{s}={s};\n", .{ mime, id });
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// A key of `group` in an ini-style file.
 pub fn groupValue(data: []const u8, group: []const u8, key: []const u8) ?[]const u8 {
     var in_group = false;
@@ -293,4 +361,38 @@ test "mimeapps groups" {
     try std.testing.expectEqualStrings("b.desktop;c.desktop", groupValue(data, "Added Associations", "image/png").?);
     try std.testing.expectEqualStrings("d.desktop", groupValue(data, "Removed Associations", "image/png").?);
     try std.testing.expect(groupValue(data, "Added Associations", "image/jpeg") == null);
+}
+
+test "set a default application" {
+    const t = std.testing;
+    const a = t.allocator;
+    const data =
+        \\[Added Associations]
+        \\image/png=b.desktop;
+        \\
+        \\[Default Applications]
+        \\image/png=a.desktop;
+        \\text/plain=ed.desktop;
+        \\
+    ;
+    const replaced = try withDefault(a, data, "image/png", "c.desktop");
+    defer a.free(replaced);
+    try t.expectEqualStrings("c.desktop;", groupValue(replaced, "Default Applications", "image/png").?);
+    // Other groups' keys of the same type are left alone.
+    try t.expectEqualStrings("b.desktop;", groupValue(replaced, "Added Associations", "image/png").?);
+    try t.expectEqualStrings("ed.desktop;", groupValue(replaced, "Default Applications", "text/plain").?);
+
+    const added = try withDefault(a, data, "image/gif", "g.desktop");
+    defer a.free(added);
+    try t.expectEqualStrings("g.desktop;", groupValue(added, "Default Applications", "image/gif").?);
+    try t.expectEqualStrings("a.desktop;", groupValue(added, "Default Applications", "image/png").?);
+
+    const fresh = try withDefault(a, "[Added Associations]\nx/y=z.desktop;", "image/gif", "g.desktop");
+    defer a.free(fresh);
+    try t.expectEqualStrings("g.desktop;", groupValue(fresh, "Default Applications", "image/gif").?);
+    try t.expect(groupValue(fresh, "Added Associations", "image/gif") == null);
+
+    const empty = try withDefault(a, "", "image/gif", "g.desktop");
+    defer a.free(empty);
+    try t.expectEqualStrings("[Default Applications]\nimage/gif=g.desktop;\n", empty);
 }
