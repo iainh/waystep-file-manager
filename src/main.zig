@@ -16,4 +16,5 @@ pub fn main() u8 {
 test {
     _ = display;
     _ = @import("mime.zig");
+    _ = @import("icons.zig");
 }
