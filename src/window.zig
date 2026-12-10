@@ -1,0 +1,1858 @@
+//! A folder's window: its items as large icons, mini icons or a list, each
+//! where it was left, as in BeOS's Tracker, drawn the NeXT way: a sunken
+//! well with the scroller on its left, and a status bar below with the
+//! path button, the item count and the free space, beside the horizontal
+//! scroller.
+//!
+//! Icons can be moved anywhere in the window; those never moved flow in
+//! the sort order around those that were. Dragging icons onto a folder or
+//! another window moves them there (Ctrl copies, Alt links); clicking the
+//! name of a selected icon renames it.
+
+const std = @import("std");
+const c = @import("c");
+const toolkit = @import("toolkit");
+const wings = toolkit.wings;
+const raster = toolkit.raster;
+const font = toolkit.font;
+const display = @import("display.zig");
+const app_mod = @import("app.zig");
+const App = app_mod.App;
+const Cmd = app_mod.Cmd;
+const cmd = app_mod.cmd;
+const folder_mod = @import("folder.zig");
+const Folder = folder_mod.Folder;
+const Entry = folder_mod.Entry;
+const state_mod = @import("state.zig");
+const View = state_mod.View;
+const ops = @import("ops.zig");
+const menu = @import("menu.zig");
+const mime_mod = @import("mime.zig");
+const panels = @import("panels.zig");
+
+const gpa = std.heap.c_allocator;
+const Rect = wings.Rect;
+const Rgb = wings.Rgb;
+
+/// The well's colour: NeXT's light gray, a step lighter than the window.
+const paper: Rgb = .{ .r = 0xcd, .g = 0xc9, .b = 0xcd };
+const scroller_w = 18;
+const margin = 6;
+const drag_threshold = 4;
+const double_click_ms = 400;
+const rename_delay_ms = 600;
+const reload_delay_ms = 120;
+const typeahead_ms = 1000;
+
+/// How a view lays out an item.
+const Metrics = struct {
+    cell_w: i32,
+    cell_h: i32,
+    icon: i32,
+};
+
+/// A shown entry and where it is, in content coordinates.
+const Slot = struct { entry: usize, x: i32, y: i32 };
+
+const Press = struct {
+    x: i32,
+    y: i32,
+    /// The item pressed, as an index into `slots`.
+    slot: ?usize,
+    /// The item was selected before the press, alone.
+    was_sole: bool = false,
+    on_label: bool = false,
+    mods: display.Mods,
+    dragged: bool = false,
+};
+
+const Band = struct {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    /// The selection when the band started, by entry index, for Ctrl and
+    /// Shift bands that add to it.
+    base: []bool,
+};
+
+const ScrollDrag = struct {
+    vertical: bool,
+    /// The pointer's offset into the knob.
+    grab: i32,
+};
+
+const Rename = struct {
+    name: [:0]u8,
+    field: wings.TextField,
+};
+
+/// A list view column.
+const Column = struct { title: []const u8, key: folder_mod.SortKey, width: i32 };
+
+pub const FolderWindow = struct {
+    app: *App,
+    folder: *Folder,
+    surface: *display.Surface,
+    state: state_mod.State,
+    sort: folder_mod.Sort,
+    width: i32,
+    height: i32,
+    scroll_x: i32 = 0,
+    scroll_y: i32 = 0,
+
+    /// The shown entries in sort order, where each is, and how far they
+    /// reach.
+    slots: std.ArrayList(Slot) = .empty,
+    extent_w: i32 = 0,
+    extent_h: i32 = 0,
+    layout_dirty: bool = true,
+    layout_width: i32 = 0,
+
+    mx: i32 = -1,
+    my: i32 = -1,
+    press: ?Press = null,
+    last_click_time: u32 = 0,
+    last_click_entry: ?usize = null,
+    band: ?Band = null,
+    scroll_drag: ?ScrollDrag = null,
+    /// The item a drag would drop into, by entry index, or the window
+    /// itself (`drop_here`).
+    drop_target: ?usize = null,
+    drop_here: bool = false,
+    /// The pointer while the window's own icons are dragged over it.
+    ghost: ?[2]i32 = null,
+    rename: ?Rename = null,
+    rename_pending: ?[:0]u8 = null,
+    /// The pointer is selecting text in the rename field.
+    rename_drag: bool = false,
+    path_menu_open: bool = false,
+    typeahead: [64]u8 = undefined,
+    typeahead_len: usize = 0,
+    typeahead_ms: i64 = 0,
+    /// The free space on the folder's file system.
+    free: ?u64 = null,
+
+    timer_fd: i32,
+    reload_at: ?i64 = null,
+    rename_at: ?i64 = null,
+
+    pub fn create(app: *App, path: []const u8) !*FolderWindow {
+        const disks = std.mem.eql(u8, path, Folder.disks_path);
+        const f = if (disks) try Folder.openDisks(app.home, app.trash_files) else try Folder.open(path);
+        errdefer f.close();
+        const w = try gpa.create(FolderWindow);
+        errdefer gpa.destroy(w);
+        var st = app.states.load(path);
+        f.show_hidden = st.hidden;
+        f.typeAll(&app.db);
+        const view_default: [2]i32 = if (disks) .{ 420, 200 } else .{ 560, 380 };
+        const width = if (st.width >= 200) st.width else view_default[0];
+        const height = if (st.height >= 120) st.height else view_default[1];
+        w.* = .{
+            .app = app,
+            .folder = f,
+            .surface = undefined,
+            .state = st,
+            .sort = .{ .key = st.sort, .descending = st.descending },
+            .width = width,
+            .height = height,
+            .timer_fd = c.timerfd_create(c.CLOCK_MONOTONIC, c.TFD_CLOEXEC | c.TFD_NONBLOCK),
+        };
+        var tb: [256]u8 = undefined;
+        w.surface = app.disp.window(.{
+            .ctx = w,
+            .paint = paint,
+            .input = input,
+            .close = onClose,
+            .resized = onResized,
+            .dnd = onDnd,
+        }, w.title(&tb), "waystep-file-manager", width, height) catch |e| {
+            st.deinit();
+            return e;
+        };
+        w.surface.setMinSize(240, 150);
+        w.applyPlaces();
+        if (f.fd >= 0) {
+            if (disks) app.disp.watchEvents(f.fd, c.POLLPRI, w, onFolderEvent) else app.disp.watch(f.fd, w, onFolderEvent);
+        }
+        app.disp.watch(w.timer_fd, w, onTimer);
+        w.measureFree();
+        return w;
+    }
+
+    fn title(w: *const FolderWindow, buf: []u8) []const u8 {
+        const f = w.folder;
+        if (f.disks) return "Disks";
+        if (std.mem.eql(u8, f.path, w.app.trash_files)) return "Trash";
+        if (std.mem.eql(u8, f.path, "/")) return "File System";
+        _ = buf;
+        return std.fs.path.basename(f.path);
+    }
+
+    pub fn isTrash(w: *const FolderWindow) bool {
+        return std.mem.eql(u8, w.folder.path, w.app.trash_files);
+    }
+
+    /// Saves the window's state and closes it.
+    pub fn close(w: *FolderWindow) void {
+        const app = w.app;
+        if (w.rename != null) w.commitRename();
+        w.saveState();
+        if (app.menus.target) |t| if (t.ctx == @as(*anyopaque, w)) app.menus.close();
+        if (w.folder.fd >= 0) app.disp.unwatch(w.folder.fd);
+        app.disp.unwatch(w.timer_fd);
+        _ = c.close(w.timer_fd);
+        if (w.band) |b| gpa.free(b.base);
+        if (w.rename_pending) |n| gpa.free(n);
+        w.folder.close();
+        if (app.disp.alive(w.surface)) w.surface.destroy();
+        w.state.deinit();
+        w.slots.deinit(gpa);
+        app.windowClosed(w);
+        gpa.destroy(w);
+    }
+
+    fn onClose(ctx: *anyopaque) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        w.close();
+    }
+
+    /// Closes the window once the event being handled is done.
+    pub fn closeLater(w: *FolderWindow) void {
+        w.app.disp.closeLater(w.surface);
+    }
+
+    fn saveState(w: *FolderWindow) void {
+        w.state.width = w.width;
+        w.state.height = w.height;
+        w.state.sort = w.sort.key;
+        w.state.descending = w.sort.descending;
+        w.state.hidden = w.folder.show_hidden;
+        if (w.folder.err == null) {
+            var keep: std.StringHashMapUnmanaged(void) = .empty;
+            defer keep.deinit(gpa);
+            for (w.folder.entries.items) |e| keep.put(gpa, e.name, {}) catch {};
+            w.state.prune(&keep);
+        }
+        w.app.states.save(w.folder.path, &w.state);
+    }
+
+    fn onResized(ctx: *anyopaque, width: i32, height: i32) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        if (width == w.width and height == w.height) return;
+        w.width = width;
+        w.height = height;
+        w.layout_dirty = true;
+        w.surface.redraw();
+    }
+
+    // ---- the folder's contents ----
+
+    /// Places saved for the current view, given to entries that have none.
+    fn applyPlaces(w: *FolderWindow) void {
+        if (w.state.view == .list) return;
+        const places = w.state.places(w.state.view);
+        for (w.folder.entries.items) |*e| {
+            if (e.pos != null) continue;
+            if (places.get(e.name)) |p| e.pos = .{ p.x, p.y };
+        }
+    }
+
+    fn onFolderEvent(ctx: *anyopaque, _: i32) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        if (!w.folder.changed()) return;
+        // A file being written changes many times: read the folder once
+        // the changes pause.
+        if (w.reload_at == null) {
+            w.reload_at = ops.monotonicMs() + reload_delay_ms;
+            w.armTimer();
+        }
+    }
+
+    /// Reads the folder again now.
+    pub fn reloadNow(w: *FolderWindow) void {
+        w.reload_at = null;
+        if (!w.folder.exists()) {
+            // The folder went away (deleted, or its volume unmounted).
+            w.closeLater();
+            return;
+        }
+        w.folder.reload();
+        w.folder.typeAll(&w.app.db);
+        w.applyPlaces();
+        w.drop_target = null;
+        w.layout_dirty = true;
+        w.measureFree();
+        w.surface.redraw();
+    }
+
+    fn measureFree(w: *FolderWindow) void {
+        w.free = null;
+        if (w.folder.disks) return;
+        var st: c.struct_statvfs = undefined;
+        if (c.statvfs(w.folder.path.ptr, &st) == 0) w.free = @as(u64, st.f_bavail) * st.f_frsize;
+    }
+
+    /// Selects the items at `paths` (in this folder) once it is read
+    /// again, as after a copy into it.
+    pub fn selectAfterReload(w: *FolderWindow, paths: []const [:0]u8) void {
+        w.reloadNow();
+        if (paths.len == 0) return;
+        w.folder.selectNone();
+        for (paths) |p| {
+            if (!std.mem.eql(u8, std.fs.path.dirname(p) orelse "", w.folder.path)) continue;
+            if (w.folder.find(std.fs.path.basename(p))) |e| e.selected = true;
+        }
+        w.layoutIfNeeded();
+        w.revealSelection();
+        w.surface.redraw();
+    }
+
+    pub fn selectOnlyName(w: *FolderWindow, name: []const u8) void {
+        w.folder.selectNone();
+        if (w.folder.find(name)) |e| e.selected = true;
+        w.layoutIfNeeded();
+        w.revealSelection();
+        w.surface.redraw();
+    }
+
+    // ---- timers ----
+
+    fn armTimer(w: *FolderWindow) void {
+        var next: ?i64 = null;
+        for ([_]?i64{ w.reload_at, w.rename_at }) |t| if (t) |v| {
+            next = if (next) |n| @min(n, v) else v;
+        };
+        var spec = std.mem.zeroes(c.struct_itimerspec);
+        if (next) |n| {
+            const ms = @max(1, n - ops.monotonicMs());
+            spec.it_value.tv_sec = @intCast(@divTrunc(ms, 1000));
+            spec.it_value.tv_nsec = @intCast(@rem(ms, 1000) * 1_000_000);
+        }
+        _ = c.timerfd_settime(w.timer_fd, 0, &spec, null);
+    }
+
+    fn onTimer(ctx: *anyopaque, fd: i32) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        var n: u64 = 0;
+        _ = c.read(fd, &n, 8);
+        const now = ops.monotonicMs();
+        if (w.reload_at) |t| if (t <= now) w.reloadNow();
+        if (w.rename_at) |t| if (t <= now) {
+            w.rename_at = null;
+            if (w.rename_pending) |name| {
+                w.rename_pending = null;
+                defer gpa.free(name);
+                w.startRename(name);
+            }
+        };
+        w.armTimer();
+    }
+
+    // ---- layout ----
+
+    fn metrics(w: *const FolderWindow) Metrics {
+        const fh: i32 = @intCast(w.app.style.normal().height);
+        return switch (w.state.view) {
+            .icons => .{ .cell_w = 100, .cell_h = 48 + 8 + fh + 8, .icon = 48 },
+            .mini => .{ .cell_w = 190, .cell_h = @max(22, fh + 6), .icon = 16 },
+            .list => .{ .cell_w = 0, .cell_h = @max(20, fh + 5), .icon = 16 },
+        };
+    }
+
+    const Geometry = struct {
+        /// The sunken well, and inside it the part that scrolls.
+        well: Rect,
+        viewport: Rect,
+        /// The list's column titles.
+        header: ?Rect,
+        vbar: Rect,
+        status: Rect,
+        path_button: Rect,
+        hbar: Rect,
+    };
+
+    fn geometry(w: *const FolderWindow) Geometry {
+        const fh: i32 = @intCast(w.app.style.small_font.height);
+        const status_h = @max(scroller_w + 6, fh + 10);
+        const W = w.width;
+        const H = w.height;
+        const well: Rect = .{ .x = scroller_w + 4, .y = 2, .w = W - scroller_w - 6, .h = H - status_h - 3 };
+        var vp: Rect = .{ .x = well.x + 2, .y = well.y + 2, .w = well.w - 4, .h = well.h - 4 };
+        var header: ?Rect = null;
+        if (w.state.view == .list) {
+            const hh: i32 = @as(i32, @intCast(w.app.style.normal().height)) + 6;
+            header = .{ .x = vp.x, .y = vp.y, .w = vp.w, .h = hh };
+            vp.y += hh;
+            vp.h -= hh;
+        }
+        const sy = H - status_h;
+        const hbar_w = @max(80, @divTrunc(W, 3));
+        return .{
+            .well = well,
+            .viewport = vp,
+            .header = header,
+            .vbar = .{ .x = 2, .y = 2, .w = scroller_w, .h = well.h },
+            .status = .{ .x = 0, .y = sy, .w = W, .h = status_h },
+            .path_button = .{ .x = 3, .y = sy + 3, .w = scroller_w + 14, .h = status_h - 6 },
+            .hbar = .{ .x = W - hbar_w - 3, .y = sy + 3 + @divTrunc(status_h - 6 - scroller_w, 2), .w = hbar_w, .h = scroller_w },
+        };
+    }
+
+    fn columns(w: *const FolderWindow, vp_w: i32) [4]Column {
+        _ = w;
+        const fixed = 80 + 150 + 150;
+        return .{
+            .{ .title = "Name", .key = .name, .width = @max(180, vp_w - fixed) },
+            .{ .title = "Size", .key = .size, .width = 80 },
+            .{ .title = "Modified", .key = .modified, .width = 150 },
+            .{ .title = "Kind", .key = .kind, .width = 150 },
+        };
+    }
+
+    fn layoutIfNeeded(w: *FolderWindow) void {
+        const g = w.geometry();
+        if (!w.layout_dirty and w.layout_width == g.viewport.w) return;
+        w.layout(g.viewport);
+    }
+
+    /// Sorts the shown entries and gives each a place: its own when it was
+    /// moved, else the next free cell.
+    fn layout(w: *FolderWindow, vp: Rect) void {
+        w.layout_dirty = false;
+        w.layout_width = vp.w;
+        const f = w.folder;
+        var order: std.ArrayList(usize) = .empty;
+        defer order.deinit(gpa);
+        for (f.entries.items, 0..) |*e, i| if (f.shown(e)) order.append(gpa, i) catch {};
+        // The Disks window keeps its own order: Home, the file system,
+        // volumes, the Trash.
+        if (!f.disks) {
+            const Ctx = struct { sort: folder_mod.Sort, entries: []Entry };
+            std.mem.sort(usize, order.items, Ctx{ .sort = w.sort, .entries = f.entries.items }, struct {
+                fn less(x: Ctx, a: usize, b: usize) bool {
+                    return x.sort.less(&x.entries[a], &x.entries[b]);
+                }
+            }.less);
+        }
+        w.slots.clearRetainingCapacity();
+        const m = w.metrics();
+        if (w.state.view == .list) {
+            for (order.items, 0..) |i, n| w.slots.append(gpa, .{ .entry = i, .x = 0, .y = @as(i32, @intCast(n)) * m.cell_h }) catch {};
+            const cols = w.columns(vp.w);
+            var tw: i32 = 0;
+            for (cols) |col| tw += col.width;
+            w.extent_w = tw;
+            w.extent_h = @as(i32, @intCast(order.items.len)) * m.cell_h;
+            w.clampScroll();
+            return;
+        }
+        const ncols: u32 = @intCast(@max(1, @divTrunc(vp.w - margin, m.cell_w)));
+        // The cells moved icons cover.
+        var taken: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer taken.deinit(gpa);
+        for (order.items) |i| {
+            const p = f.entries.items[i].pos orelse continue;
+            const c0 = @divFloor(p[0] - margin, m.cell_w);
+            const c1 = @divFloor(p[0] - margin + m.cell_w - 1, m.cell_w);
+            const r0 = @divFloor(p[1] - margin, m.cell_h);
+            const r1 = @divFloor(p[1] - margin + m.cell_h - 1, m.cell_h);
+            var r = @max(r0, 0);
+            while (r <= r1) : (r += 1) {
+                var col = @max(c0, 0);
+                while (col <= c1 and col < ncols) : (col += 1) taken.put(gpa, @as(u32, @intCast(r)) * ncols + @as(u32, @intCast(col)), {}) catch {};
+            }
+        }
+        var next: u32 = 0;
+        var ew: i32 = 0;
+        var eh: i32 = 0;
+        for (order.items) |i| {
+            const e = &f.entries.items[i];
+            var x: i32 = undefined;
+            var y: i32 = undefined;
+            if (e.pos) |p| {
+                x = p[0];
+                y = p[1];
+            } else {
+                while (taken.contains(next)) next += 1;
+                x = margin + @as(i32, @intCast(next % ncols)) * m.cell_w;
+                y = margin + @as(i32, @intCast(next / ncols)) * m.cell_h;
+                next += 1;
+            }
+            w.slots.append(gpa, .{ .entry = i, .x = x, .y = y }) catch {};
+            ew = @max(ew, x + m.cell_w + margin);
+            eh = @max(eh, y + m.cell_h + margin);
+        }
+        w.extent_w = ew;
+        w.extent_h = eh;
+        w.clampScroll();
+    }
+
+    fn clampScroll(w: *FolderWindow) void {
+        const g = w.geometry();
+        // Icons moved above or left of the origin can be scrolled to.
+        var min_x: i32 = 0;
+        var min_y: i32 = 0;
+        for (w.slots.items) |s| {
+            min_x = @min(min_x, s.x - margin);
+            min_y = @min(min_y, s.y - margin);
+        }
+        w.scroll_x = std.math.clamp(w.scroll_x, min_x, @max(min_x, w.extent_w - g.viewport.w));
+        w.scroll_y = std.math.clamp(w.scroll_y, min_y, @max(min_y, w.extent_h - g.viewport.h));
+    }
+
+    /// Where a slot's icon and name are, in content coordinates.
+    const ItemRects = struct { icon: Rect, label: Rect, row: Rect };
+
+    fn itemRects(w: *const FolderWindow, s: Slot, selected: bool) ItemRects {
+        const m = w.metrics();
+        const fnt = w.app.style.normal();
+        const fh: i32 = @intCast(fnt.height);
+        const name = w.folder.entries.items[s.entry].name;
+        const tw = wings.textWidth(fnt, name);
+        switch (w.state.view) {
+            .icons => {
+                const icon: Rect = .{ .x = s.x + @divTrunc(m.cell_w - m.icon, 2), .y = s.y + 4, .w = m.icon, .h = m.icon };
+                const lw = @min(tw, if (selected) m.cell_w * 3 else m.cell_w - 6);
+                const label: Rect = .{ .x = s.x + @divTrunc(m.cell_w - lw, 2) - 2, .y = s.y + 4 + m.icon + 3, .w = lw + 4, .h = fh + 2 };
+                return .{ .icon = icon, .label = label, .row = .{ .x = s.x, .y = s.y, .w = m.cell_w, .h = m.cell_h } };
+            },
+            .mini => {
+                const icon: Rect = .{ .x = s.x + 2, .y = s.y + @divTrunc(m.cell_h - m.icon, 2), .w = m.icon, .h = m.icon };
+                const lw = @min(tw, if (selected) m.cell_w * 3 else m.cell_w - m.icon - 10);
+                const label: Rect = .{ .x = s.x + m.icon + 4, .y = s.y + @divTrunc(m.cell_h - fh - 2, 2), .w = lw + 4, .h = fh + 2 };
+                return .{ .icon = icon, .label = label, .row = .{ .x = s.x, .y = s.y, .w = m.cell_w, .h = m.cell_h } };
+            },
+            .list => {
+                const row: Rect = .{ .x = 0, .y = s.y, .w = @max(w.extent_w, w.geometry().viewport.w), .h = m.cell_h };
+                const icon: Rect = .{ .x = 4, .y = s.y + @divTrunc(m.cell_h - m.icon, 2), .w = m.icon, .h = m.icon };
+                const label: Rect = .{ .x = 4 + m.icon + 4, .y = s.y + @divTrunc(m.cell_h - fh - 2, 2), .w = @min(tw + 4, w.columns(w.geometry().viewport.w)[0].width - m.icon - 12), .h = fh + 2 };
+                return .{ .icon = icon, .label = label, .row = row };
+            },
+        }
+    }
+
+    const Hit = struct { slot: usize, on_label: bool };
+
+    /// The item at content point (x, y): the topmost, as drawn last.
+    fn hitAt(w: *const FolderWindow, x: i32, y: i32) ?Hit {
+        var i = w.slots.items.len;
+        while (i > 0) {
+            i -= 1;
+            const s = w.slots.items[i];
+            const e = &w.folder.entries.items[s.entry];
+            const r = w.itemRects(s, e.selected);
+            if (w.state.view == .list) {
+                if (r.row.contains(x, y)) return .{ .slot = i, .on_label = r.label.contains(x, y) };
+                continue;
+            }
+            if (r.label.contains(x, y)) return .{ .slot = i, .on_label = true };
+            if (r.icon.contains(x, y)) return .{ .slot = i, .on_label = false };
+        }
+        return null;
+    }
+
+    fn toContent(w: *const FolderWindow, g: Geometry, x: i32, y: i32) [2]i32 {
+        return .{ x - g.viewport.x + w.scroll_x, y - g.viewport.y + w.scroll_y };
+    }
+
+    fn slotOf(w: *const FolderWindow, entry: usize) ?usize {
+        for (w.slots.items, 0..) |s, i| if (s.entry == entry) return i;
+        return null;
+    }
+
+    /// Scrolls so the slot is in view.
+    fn reveal(w: *FolderWindow, slot: usize) void {
+        const g = w.geometry();
+        const s = w.slots.items[slot];
+        const r = w.itemRects(s, false).row;
+        const pad: i32 = if (w.state.view == .list) 0 else margin;
+        if (r.y < w.scroll_y) w.scroll_y = r.y - pad;
+        if (r.y + r.h > w.scroll_y + g.viewport.h) w.scroll_y = r.y + r.h - g.viewport.h + pad;
+        if (w.state.view != .list) {
+            if (r.x < w.scroll_x) w.scroll_x = r.x - margin;
+            if (r.x + r.w > w.scroll_x + g.viewport.w) w.scroll_x = r.x + r.w - g.viewport.w + margin;
+        }
+        w.clampScroll();
+    }
+
+    fn revealSelection(w: *FolderWindow) void {
+        for (w.slots.items, 0..) |s, i| if (w.folder.entries.items[s.entry].selected) return w.reveal(i);
+    }
+
+    // ---- painting ----
+
+    fn paint(ctx: *anyopaque, frame: *display.Frame) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        if (frame.width != w.width or frame.height != w.height) {
+            w.width = frame.width;
+            w.height = frame.height;
+            w.layout_dirty = true;
+        }
+        w.layoutIfNeeded();
+        w.clampScroll();
+        const g = w.geometry();
+        const cv = frame.cv;
+        wings.fill(cv, 0, 0, frame.width, frame.height, wings.gray);
+        wings.fill(cv, g.well.x, g.well.y, g.well.w, g.well.h, paper);
+        w.paintItems(frame, g);
+        if (g.header) |h| w.paintHeader(frame, h);
+        wings.drawRelief(cv, g.well.x, g.well.y, g.well.w, g.well.h, .sunken);
+        const vp = g.viewport;
+        paintScroller(cv, g.vbar, true, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true));
+        w.paintStatus(frame, g);
+        if (w.rename) |*r| {
+            const fr = w.renameRect(g);
+            r.field.rect = fr;
+            r.field.focused = true;
+            r.field.paint(cv);
+        }
+    }
+
+    /// How far above or left of the origin moved icons reach.
+    fn minScroll(w: *const FolderWindow, vertical: bool) i32 {
+        var v: i32 = 0;
+        for (w.slots.items) |s| v = @min(v, (if (vertical) s.y else s.x) - margin);
+        return v;
+    }
+
+    /// The image an entry shows: its thumbnail when it is a picture shown
+    /// large, else its icon.
+    fn imageFor(w: *FolderWindow, e: *const Entry, px: u32) struct { img: *raster.Image, thumb: bool } {
+        const app = w.app;
+        if (w.state.view == .icons and !w.folder.disks and e.kind == .file) {
+            if (e.mime) |m| if (std.mem.startsWith(u8, m, "image/") and e.size > 0 and e.size < 64 << 20) {
+                var pb: [std.fs.max_path_bytes]u8 = undefined;
+                if (app.thumbFor(w.folder.pathOf(e.name, &pb), e.mtime)) |t| return .{ .img = t, .thumb = true };
+            };
+        }
+        return .{ .img = app.iconFor(w.folder, e, px), .thumb = false };
+    }
+
+    fn paintItems(w: *FolderWindow, frame: *display.Frame, g: Geometry) void {
+        const app = w.app;
+        const vp = g.viewport;
+        const cv = frame.cv.clipped(vp.x, vp.y, vp.x + vp.w, vp.y + vp.h);
+        const fnt = app.style.normal();
+        const fh: i32 = @intCast(fnt.height);
+        if (w.folder.err) |msg| {
+            var mb: [300]u8 = undefined;
+            const s = std.fmt.bufPrint(&mb, "This folder cannot be read: {s}.", .{msg}) catch "This folder cannot be read.";
+            wings.paintText(cv, fnt, vp.x + 10, vp.y + 20, vp.w - 20, .center, wings.dark_gray, true, s);
+            return;
+        }
+        const ox = vp.x - w.scroll_x;
+        const oy = vp.y - w.scroll_y;
+        const m = w.metrics();
+        const px: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(m.icon)) * frame.scale));
+        const cols = w.columns(vp.w);
+        for (w.slots.items) |s| {
+            const e = &w.folder.entries.items[s.entry];
+            const r = w.itemRects(s, e.selected);
+            // Skip what is out of sight (a selected name may be wider).
+            const reach = if (w.state.view == .list) 0 else m.cell_w;
+            if (s.x + ox + r.row.w + reach < vp.x or s.x + ox - reach > vp.x + vp.w) continue;
+            if (r.row.y + oy + r.row.h < vp.y or r.row.y + oy > vp.y + vp.h) continue;
+            const is_target = w.drop_target == s.entry;
+            const lit = e.selected or is_target;
+            if (w.state.view == .list and lit) {
+                fillIn(frame.cv, vp, r.row.x + ox, r.row.y + oy, @max(r.row.w, vp.w + w.scroll_x), r.row.h, if (is_target) wings.dark_gray else wings.white);
+            }
+            w.paintImage(frame, cv, e, px, m.icon, .{ .x = r.icon.x + ox, .y = r.icon.y + oy, .w = r.icon.w, .h = r.icon.h }, lit);
+            // The name.
+            const lr: Rect = .{ .x = r.label.x + ox, .y = r.label.y + oy, .w = r.label.w, .h = r.label.h };
+            const renaming = if (w.rename) |rn| std.mem.eql(u8, rn.name, e.name) else false;
+            if (!renaming) {
+                if (w.state.view != .list and lit) fillIn(frame.cv, vp, lr.x, lr.y, lr.w, lr.h, if (is_target) wings.dark_gray else wings.white);
+                var nb: [256]u8 = undefined;
+                const shown = menu.fit(fnt, e.name, lr.w - 4, &nb);
+                const col = if (is_target) wings.white else if (e.cut) wings.dark_gray else wings.black;
+                wings.drawString(cv, fnt, col, lr.x + 2, lr.y + 1, shown);
+                if (e.isLink() and w.state.view == .list) {
+                    // Links' names are underlined, as BeOS shows them.
+                    const tw = wings.textWidth(fnt, shown);
+                    fillIn(frame.cv, vp, lr.x + 2, lr.y + fh, tw, 1, col);
+                }
+            }
+            if (w.state.view == .list) w.paintColumns(cv, e, cols, r.row.y + oy, m.cell_h, ox, is_target);
+        }
+        // Icons being moved within the window, faded at the pointer.
+        if (w.ghost) |gp| if (app.drag) |d| if (d.origin == w) {
+            const cp = w.toContent(g, gp[0], gp[1]);
+            const dx = cp[0] - d.press[0];
+            const dy = cp[1] - d.press[1];
+            for (w.slots.items) |s| {
+                const e = &w.folder.entries.items[s.entry];
+                if (!e.selected) continue;
+                const r = w.itemRects(s, false);
+                const img = w.imageFor(e, px).img;
+                frame.image(cv, app.shaded(img, false), r.icon.x + ox + dx, r.icon.y + oy + dy, r.icon.w, r.icon.h);
+            }
+        };
+        if (w.band) |b| {
+            const x0 = @min(b.x0, b.x1) + ox;
+            const y0 = @min(b.y0, b.y1) + oy;
+            const bw = @max(b.x0, b.x1) + ox - x0;
+            const bh = @max(b.y0, b.y1) + oy - y0;
+            fillIn(frame.cv, vp, x0, y0, bw + 1, 1, wings.black);
+            fillIn(frame.cv, vp, x0, y0 + bh, bw + 1, 1, wings.black);
+            fillIn(frame.cv, vp, x0, y0, 1, bh + 1, wings.black);
+            fillIn(frame.cv, vp, x0 + bw, y0, 1, bh + 1, wings.black);
+        }
+        if (w.drop_here and w.drop_target == null and w.ghost == null) {
+            // A drop would go into this folder: outline the well.
+            fillIn(frame.cv, vp, vp.x, vp.y, vp.w, 2, wings.black);
+            fillIn(frame.cv, vp, vp.x, vp.y + vp.h - 2, vp.w, 2, wings.black);
+            fillIn(frame.cv, vp, vp.x, vp.y, 2, vp.h, wings.black);
+            fillIn(frame.cv, vp, vp.x + vp.w - 2, vp.y, 2, vp.h, wings.black);
+        }
+    }
+
+    fn paintImage(w: *FolderWindow, frame: *display.Frame, cv: font.Canvas, e: *const Entry, px: u32, size: i32, r: Rect, lit: bool) void {
+        const app = w.app;
+        const im = w.imageFor(e, px);
+        var img = im.img;
+        if (lit) img = app.shaded(img, true) else if (e.cut) img = app.shaded(img, false);
+        if (im.thumb) {
+            // Pictures keep their shape, in a thin frame.
+            const iw: i32 = @intCast(img.width);
+            const ih: i32 = @intCast(img.height);
+            var dw = size;
+            var dh = size;
+            if (iw > ih) dh = @max(1, @divTrunc(size * ih, iw)) else dw = @max(1, @divTrunc(size * iw, ih));
+            const x = r.x + @divTrunc(size - dw, 2);
+            const y = r.y + size - dh;
+            frame.image(cv, img, x, y, dw, dh);
+            const k = cv.clip orelse return;
+            const clip: Rect = .{ .x = k.x0, .y = k.y0, .w = k.x1 - k.x0, .h = k.y1 - k.y0 };
+            const col = wings.dark_gray;
+            fillIn(frame.cv, clip, x - 1, y - 1, dw + 2, 1, col);
+            fillIn(frame.cv, clip, x - 1, y + dh, dw + 2, 1, col);
+            fillIn(frame.cv, clip, x - 1, y, 1, dh, col);
+            fillIn(frame.cv, clip, x + dw, y, 1, dh, col);
+        } else frame.image(cv, img, r.x, r.y, r.w, r.h);
+        if (e.isLink() and w.state.view != .list) {
+            const es = @max(8, @divTrunc(size, 2));
+            const epx: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(es)) * frame.scale));
+            if (app.icons.get("emblem-symbolic-link", epx)) |em| frame.image(cv, em, r.x, r.y + size - es, es, es);
+        }
+    }
+
+    fn paintColumns(w: *FolderWindow, cv: font.Canvas, e: *const Entry, cols: [4]Column, y: i32, h: i32, ox: i32, lit_target: bool) void {
+        const fnt = w.app.style.normal();
+        const fh: i32 = @intCast(fnt.height);
+        const ty = y + @divTrunc(h - fh, 2);
+        const col_rgb = if (lit_target) wings.white else wings.black;
+        var x = ox + cols[0].width;
+        for (cols[1..]) |col| {
+            var buf: [256]u8 = undefined;
+            const text: []const u8 = switch (col.key) {
+                .size => if (e.isDir() or w.folder.disks) "\u{2013}" else folder_mod.formatSize(&buf, e.size),
+                .modified => if (w.folder.disks) "" else folder_mod.formatDate(&buf, e.mtime),
+                .kind => w.kindOf(e),
+                .name => "",
+            };
+            var fb: [256]u8 = undefined;
+            const shown = menu.fit(fnt, text, col.width - 12, &fb);
+            const tx = if (col.key == .size) x + col.width - 8 - wings.textWidth(fnt, shown) else x + 6;
+            wings.drawString(cv, fnt, col_rgb, tx, ty, shown);
+            x += col.width;
+        }
+    }
+
+    /// The entry's kind as people read it: "PNG image", "Folder".
+    fn kindOf(w: *FolderWindow, e: *const Entry) []const u8 {
+        if (w.folder.disks) return if (e.device != null) "Volume" else if (std.mem.eql(u8, e.name, "Trash")) "Trash" else "Folder";
+        if (e.isDir()) return if (e.isLink()) "Link to folder" else "Folder";
+        if (e.kind == .broken_link) return "Broken link";
+        const m = e.mime orelse return "";
+        return w.app.db.comment(w.app.io, m) orelse m;
+    }
+
+    fn paintHeader(w: *FolderWindow, frame: *display.Frame, h: Rect) void {
+        const cv = frame.cv.clipped(h.x, h.y, h.x + h.w, h.y + h.h);
+        const fnt = w.app.style.normal();
+        const fh: i32 = @intCast(fnt.height);
+        var x = h.x - w.scroll_x;
+        for (w.columns(w.geometry().viewport.w)) |col| {
+            const cw = col.width;
+            fillIn(frame.cv, h, x, h.y, cw, h.h, if (w.sort.key == col.key) wings.white else wings.gray);
+            if (x + cw > h.x and x < h.x + h.w) {
+                const s = wings.Sub.begin(frame.cv, .{ .x = @max(x, h.x), .y = h.y, .w = @min(x + cw, h.x + h.w) - @max(x, h.x), .h = h.h }) catch continue;
+                wings.drawRelief(s.cv, x - @max(x, h.x), 0, cw, h.h, .raised);
+                s.commit();
+            }
+            wings.drawString(cv, fnt, wings.black, x + 6, h.y + @divTrunc(h.h - fh, 2), col.title);
+            if (w.sort.key == col.key) {
+                // The sort order's arrow.
+                const ax: f32 = @floatFromInt(x + cw - 14);
+                const ay: f32 = @floatFromInt(h.y + @divTrunc(h.h, 2));
+                const pts: [3][2]f32 = if (w.sort.descending) .{ .{ ax, ay - 3 }, .{ ax + 8, ay - 3 }, .{ ax + 4, ay + 3 } } else .{ .{ ax, ay + 3 }, .{ ax + 8, ay + 3 }, .{ ax + 4, ay - 3 } };
+                cv.triangle(pts, .{ 0, 0, 0 });
+            }
+            x += cw;
+        }
+    }
+
+    fn paintStatus(w: *FolderWindow, frame: *display.Frame, g: Geometry) void {
+        const app = w.app;
+        const cv = frame.cv;
+        const st = g.status;
+        wings.drawRelief(cv, st.x, st.y, st.w, st.h, .raised);
+        // The path button: the folder's icon, opening its parents.
+        const pb = g.path_button;
+        const pushed = w.path_menu_open and app.menus.isOpen();
+        wings.fill(cv, pb.x, pb.y, pb.w, pb.h, if (pushed) wings.white else wings.gray);
+        wings.drawRelief(cv, pb.x, pb.y, pb.w, pb.h, if (pushed) .pushed else .raised);
+        const isz: i32 = 16;
+        const px: u32 = @intFromFloat(@ceil(16 * frame.scale));
+        const icon = if (w.folder.disks) (app.icons.get("drive-harddisk", px) orelse app.folderIcon("/", px)) else app.folderIcon(w.folder.path, px);
+        frame.image(cv, icon, pb.x + 4, pb.y + @divTrunc(pb.h - isz, 2), isz, isz);
+        const ax: f32 = @floatFromInt(pb.x + pb.w - 9);
+        const ay: f32 = @floatFromInt(pb.y + @divTrunc(pb.h, 2));
+        cv.triangle(.{ .{ ax - 3, ay - 2 }, .{ ax + 3, ay - 2 }, .{ ax, ay + 2 } }, .{ 0, 0, 0 });
+        // What the window holds.
+        const sf = app.style.small_font;
+        const fh: i32 = @intCast(sf.height);
+        var buf: [200]u8 = undefined;
+        var n: usize = 0;
+        for (w.slots.items) |_| n += 1;
+        const sel = w.folder.selectedCount();
+        const noun = if (w.folder.disks) "disk" else "item";
+        var text: []const u8 = if (sel > 0)
+            std.fmt.bufPrint(&buf, "{d} of {d} {s}{s} selected", .{ sel, n, noun, if (n == 1) "" else "s" }) catch ""
+        else
+            std.fmt.bufPrint(&buf, "{d} {s}{s}", .{ n, noun, if (n == 1) "" else "s" }) catch "";
+        var buf2: [240]u8 = undefined;
+        if (w.free) |free| {
+            var sb: [32]u8 = undefined;
+            text = std.fmt.bufPrint(&buf2, "{s}, {s} free", .{ text, folder_mod.formatSize(&sb, free) }) catch text;
+        }
+        const tx = pb.x + pb.w + 8;
+        var fb: [256]u8 = undefined;
+        const tcv = cv.clipped(tx, st.y, g.hbar.x - 6, st.y + st.h);
+        wings.drawString(tcv, sf, wings.black, tx, st.y + @divTrunc(st.h - fh, 2), menu.fit(sf, text, g.hbar.x - 6 - tx, &fb));
+        paintScroller(cv, g.hbar, false, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false));
+    }
+
+    /// The rename field, over the name, in window coordinates.
+    fn renameRect(w: *const FolderWindow, g: Geometry) Rect {
+        const fh: i32 = @intCast(w.app.style.normal().height);
+        const r = w.rename orelse return .{};
+        const e = w.folder.find(r.name) orelse return .{};
+        const idx = (@intFromPtr(e) - @intFromPtr(w.folder.entries.items.ptr)) / @sizeOf(Entry);
+        const slot = w.slotOf(idx) orelse return .{};
+        const lr = w.itemRects(w.slots.items[slot], false).label;
+        const fw = @max(140, wings.textWidth(w.app.style.normal(), r.field.text.items) + 24);
+        const cx = lr.x + @divTrunc(lr.w, 2);
+        const x = if (w.state.view == .icons) cx - @divTrunc(fw, 2) else lr.x - 2;
+        return .{ .x = x + g.viewport.x - w.scroll_x, .y = lr.y - 2 + g.viewport.y - w.scroll_y, .w = fw, .h = fh + 6 };
+    }
+
+    // ---- scrollers ----
+
+    const ScrollerParts = struct { trough: Rect, knob: ?Rect, less: Rect, more: Rect };
+
+    /// A WINGs scroller's parts: the trough, the knob (none when all is
+    /// shown) and the two arrows at the end, as WINGs puts them.
+    fn scrollerParts(r: Rect, vertical: bool, pos: i32, visible: i32, total: i32) ScrollerParts {
+        const a = scroller_w - 2;
+        var p: ScrollerParts = undefined;
+        if (vertical) {
+            p.trough = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h - 2 * a };
+            p.less = .{ .x = r.x + 1, .y = r.y + r.h - 2 * a, .w = r.w - 2, .h = a };
+            p.more = .{ .x = r.x + 1, .y = r.y + r.h - a, .w = r.w - 2, .h = a };
+        } else {
+            p.trough = .{ .x = r.x, .y = r.y, .w = r.w - 2 * a, .h = r.h };
+            p.less = .{ .x = r.x + r.w - 2 * a, .y = r.y + 1, .w = a, .h = r.h - 2 };
+            p.more = .{ .x = r.x + r.w - a, .y = r.y + 1, .w = a, .h = r.h - 2 };
+        }
+        p.knob = null;
+        if (total > visible and visible > 0) {
+            const len = (if (vertical) p.trough.h else p.trough.w) - 2;
+            const kl = @max(a, @divTrunc(len * visible, total));
+            const span = len - kl;
+            const off = @divTrunc(span * std.math.clamp(pos, 0, total - visible), total - visible);
+            p.knob = if (vertical)
+                .{ .x = r.x + 1, .y = p.trough.y + 1 + off, .w = r.w - 2, .h = kl }
+            else
+                .{ .x = p.trough.x + 1 + off, .y = r.y + 1, .w = kl, .h = r.h - 2 };
+        }
+        return p;
+    }
+
+    fn paintScroller(cv: font.Canvas, r: Rect, vertical: bool, pos: i32, visible: i32, total: i32) void {
+        const p = scrollerParts(r, vertical, pos, visible, total);
+        wings.fill(cv, r.x, r.y, r.w, r.h, wings.dark_gray);
+        if (p.knob) |k| {
+            wings.fill(cv, k.x, k.y, k.w, k.h, wings.gray);
+            wings.drawRelief(cv, k.x, k.y, k.w, k.h, .raised);
+            const dx = k.x + @divTrunc(k.w, 2) - 3;
+            const dy = k.y + @divTrunc(k.h, 2) - 3;
+            wings.drawRelief(cv, dx, dy, 6, 6, .sunken);
+        }
+        inline for (.{ p.less, p.more }, .{ true, false }) |ar, less| {
+            wings.fill(cv, ar.x, ar.y, ar.w, ar.h, wings.gray);
+            wings.drawRelief(cv, ar.x, ar.y, ar.w, ar.h, .raised);
+            const cx = ar.x + @divTrunc(ar.w, 2);
+            const cy = ar.y + @divTrunc(ar.h, 2);
+            var i: i32 = 0;
+            while (i < 4) : (i += 1) {
+                if (vertical) {
+                    const y = if (less) cy - 2 + i else cy + 1 - i;
+                    wings.fill(cv, cx - i, y, 2 * i + 1, 1, if (p.knob != null) wings.black else wings.dark_gray);
+                } else {
+                    const x = if (less) cx - 2 + i else cx + 1 - i;
+                    wings.fill(cv, x, cy - i, 1, 2 * i + 1, if (p.knob != null) wings.black else wings.dark_gray);
+                }
+            }
+        }
+    }
+
+    /// The scroller's values for one axis: where, how much shows, how much
+    /// there is, all counted from the content's top or left.
+    fn axis(w: *const FolderWindow, vertical: bool) [3]i32 {
+        const g = w.geometry();
+        const min = w.minScroll(vertical);
+        return if (vertical)
+            .{ w.scroll_y - min, g.viewport.h, w.extent_h - min }
+        else
+            .{ w.scroll_x - min, g.viewport.w, w.extent_w - min };
+    }
+
+    fn scrollBy(w: *FolderWindow, vertical: bool, d: i32) void {
+        if (vertical) w.scroll_y += d else w.scroll_x += d;
+        w.clampScroll();
+        w.surface.redraw();
+    }
+
+    /// A press on a scroller: an arrow steps, the trough pages, the knob
+    /// is dragged.
+    fn pressScroller(w: *FolderWindow, r: Rect, vertical: bool, x: i32, y: i32) void {
+        const v = w.axis(vertical);
+        const p = scrollerParts(r, vertical, v[0], v[1], v[2]);
+        const step = w.metrics().cell_h;
+        if (p.less.contains(x, y)) return w.scrollBy(vertical, -step);
+        if (p.more.contains(x, y)) return w.scrollBy(vertical, step);
+        const k = p.knob orelse return;
+        if (k.contains(x, y)) {
+            w.scroll_drag = .{ .vertical = vertical, .grab = if (vertical) y - k.y else x - k.x };
+            return;
+        }
+        const before = if (vertical) y < k.y else x < k.x;
+        w.scrollBy(vertical, if (before) -(v[1] - step) else v[1] - step);
+    }
+
+    fn dragScroller(w: *FolderWindow, sd: ScrollDrag, x: i32, y: i32) void {
+        const g = w.geometry();
+        const r = if (sd.vertical) g.vbar else g.hbar;
+        const v = w.axis(sd.vertical);
+        const p = scrollerParts(r, sd.vertical, v[0], v[1], v[2]);
+        const k = p.knob orelse return;
+        const len = (if (sd.vertical) p.trough.h else p.trough.w) - 2;
+        const kl = if (sd.vertical) k.h else k.w;
+        const span = len - kl;
+        if (span <= 0) return;
+        const t0 = if (sd.vertical) p.trough.y + 1 else p.trough.x + 1;
+        const off = std.math.clamp((if (sd.vertical) y else x) - sd.grab - t0, 0, span);
+        const pos = @divTrunc(off * (v[2] - v[1]) + @divTrunc(span, 2), span);
+        const min = w.minScroll(sd.vertical);
+        if (sd.vertical) w.scroll_y = min + pos else w.scroll_x = min + pos;
+        w.clampScroll();
+        w.surface.redraw();
+    }
+
+    // ---- selection ----
+
+    /// The selected entries' paths, owned by the caller (free with
+    /// `freePaths`).
+    pub fn selectedPaths(w: *const FolderWindow) std.ArrayList([]const u8) {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (w.slots.items) |s| {
+            const e = &w.folder.entries.items[s.entry];
+            if (!e.selected) continue;
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const p = gpa.dupe(u8, e.path(w.folder, &pb)) catch continue;
+            out.append(gpa, p) catch gpa.free(p);
+        }
+        return out;
+    }
+
+    pub fn freePaths(list: *std.ArrayList([]const u8)) void {
+        for (list.items) |p| gpa.free(p);
+        list.deinit(gpa);
+    }
+
+    /// The selected entry, when exactly one is.
+    fn soleSelected(w: *FolderWindow) ?*Entry {
+        var found: ?*Entry = null;
+        for (w.slots.items) |s| {
+            const e = &w.folder.entries.items[s.entry];
+            if (!e.selected) continue;
+            if (found != null) return null;
+            found = e;
+        }
+        return found;
+    }
+
+    fn anySelected(w: *const FolderWindow) bool {
+        for (w.slots.items) |s| if (w.folder.entries.items[s.entry].selected) return true;
+        return false;
+    }
+
+    fn selectSlot(w: *FolderWindow, slot: usize, extend: bool) void {
+        if (!extend) w.folder.selectNone();
+        w.folder.entries.items[w.slots.items[slot].entry].selected = true;
+        w.reveal(slot);
+        w.surface.redraw();
+    }
+
+    fn updateBand(w: *FolderWindow) void {
+        const b = w.band orelse return;
+        const x0 = @min(b.x0, b.x1);
+        const y0 = @min(b.y0, b.y1);
+        const x1 = @max(b.x0, b.x1);
+        const y1 = @max(b.y0, b.y1);
+        for (w.slots.items) |s| {
+            const e = &w.folder.entries.items[s.entry];
+            const r = w.itemRects(s, false);
+            const hit = if (w.state.view == .list)
+                r.row.y + r.row.h > y0 and r.row.y < y1 and x0 < r.label.x + r.label.w
+            else
+                intersects(r.icon, x0, y0, x1, y1) or intersects(r.label, x0, y0, x1, y1);
+            e.selected = b.base[s.entry] or hit;
+        }
+        w.surface.redraw();
+    }
+
+    /// The slot next to the selected one in a direction: the list's next
+    /// row, or the nearest icon that way.
+    fn neighbour(w: *FolderWindow, dx: i32, dy: i32) ?usize {
+        if (w.slots.items.len == 0) return null;
+        var cur: ?usize = null;
+        for (w.slots.items, 0..) |s, i| if (w.folder.entries.items[s.entry].selected) {
+            cur = i;
+        };
+        const from = cur orelse return 0;
+        if (w.state.view == .list) {
+            if (dy > 0) return @min(from + 1, w.slots.items.len - 1);
+            if (dy < 0) return from -| 1;
+            return from;
+        }
+        const a = w.slots.items[from];
+        var best: ?usize = null;
+        var best_d: i64 = std.math.maxInt(i64);
+        for (w.slots.items, 0..) |s, i| {
+            if (i == from) continue;
+            const ex = s.x - a.x;
+            const ey = s.y - a.y;
+            // Ahead in the direction, and more along it than across it.
+            const along = ex * dx + ey * dy;
+            const across = if (dx != 0) @abs(ey) else @abs(ex);
+            if (along <= 0 or across * 2 > @abs(along) * 3) continue;
+            const d = @as(i64, along) * along + @as(i64, across) * across * 4;
+            if (d < best_d) {
+                best_d = d;
+                best = i;
+            }
+        }
+        return best orelse from;
+    }
+
+    /// Type-ahead: selects the first item whose name starts with what was
+    /// typed in the last second.
+    fn typeAhead(w: *FolderWindow, text: []const u8) void {
+        const now = ops.monotonicMs();
+        if (now - w.typeahead_ms > typeahead_ms) w.typeahead_len = 0;
+        w.typeahead_ms = now;
+        const n = @min(text.len, w.typeahead.len - w.typeahead_len);
+        @memcpy(w.typeahead[w.typeahead_len..][0..n], text[0..n]);
+        w.typeahead_len += n;
+        const prefix = w.typeahead[0..w.typeahead_len];
+        // Slots are in sort order, so the first match is the one listed first.
+        for (w.slots.items, 0..) |s, i| {
+            const name = w.folder.entries.items[s.entry].name;
+            if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return w.selectSlot(i, false);
+        }
+    }
+
+    // ---- renaming ----
+
+    pub fn startRename(w: *FolderWindow, name: []const u8) void {
+        if (w.folder.disks or w.isTrash()) return;
+        w.cancelRename();
+        const z = gpa.dupeSentinel(u8, name, 0) catch return;
+        var field = wings.TextField.init(w.app.style.normal(), .{ .w = 140, .h = @as(i32, @intCast(w.app.style.normal().height)) + 6 });
+        field.setText(name);
+        // The name without its extension, as Tracker selects it.
+        var stem = name.len;
+        if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| if (dot > 0) {
+            stem = dot;
+        };
+        field.select(0, stem);
+        field.focused = true;
+        w.rename = .{ .name = z, .field = field };
+        if (w.folder.find(name)) |e| {
+            const idx = (@intFromPtr(e) - @intFromPtr(w.folder.entries.items.ptr)) / @sizeOf(Entry);
+            if (w.slotOf(idx)) |s| w.reveal(s);
+        }
+        w.surface.redraw();
+    }
+
+    fn cancelRename(w: *FolderWindow) void {
+        if (w.rename) |*r| {
+            gpa.free(r.name);
+            r.field.deinit();
+        }
+        w.rename = null;
+        w.rename_drag = false;
+        w.surface.redraw();
+    }
+
+    /// Renames the file to what the field holds, keeping its place.
+    fn commitRename(w: *FolderWindow) void {
+        const r = &(w.rename orelse return);
+        const new = std.mem.trim(u8, r.field.text.items, " ");
+        if (new.len == 0 or std.mem.eql(u8, new, r.name)) return w.cancelRename();
+        if (std.mem.indexOfScalar(u8, new, '/') != null or std.mem.eql(u8, new, ".") or std.mem.eql(u8, new, "..")) {
+            w.app.alert("Cannot Rename", "A name cannot contain \u{201c}/\u{201d}, or be \u{201c}.\u{201d} or \u{201c}..\u{201d}.");
+            return;
+        }
+        var ob: [std.fs.max_path_bytes]u8 = undefined;
+        var nb: [std.fs.max_path_bytes]u8 = undefined;
+        const old_path = w.folder.pathOf(r.name, &ob);
+        const new_path = w.folder.pathOf(new, &nb);
+        // A change of case alone is the same name on some file systems.
+        if (ops.exists(new_path) and !std.ascii.eqlIgnoreCase(new, r.name)) {
+            var mb: [600]u8 = undefined;
+            w.app.alert("Cannot Rename", std.fmt.bufPrint(&mb, "There is already an item called \u{201c}{s}\u{201d} in this folder.", .{new}) catch "The name is taken.");
+            return;
+        }
+        if (c.rename(old_path.ptr, new_path.ptr) != 0) {
+            var mb: [600]u8 = undefined;
+            w.app.alert("Cannot Rename", std.fmt.bufPrint(&mb, "\u{201c}{s}\u{201d} cannot be renamed: {s}.", .{ r.name, std.mem.span(c.strerror(std.c._errno().*)) }) catch "The item cannot be renamed.");
+            return w.cancelRename();
+        }
+        // The item keeps its place under its new name.
+        for ([_]View{ .icons, .mini }) |v| if (w.state.places(v).get(r.name)) |p| w.state.setPlace(v, new, p);
+        var pos: ?[2]i32 = null;
+        if (w.folder.find(r.name)) |e| pos = e.pos;
+        const new_name = gpa.dupe(u8, new) catch return w.cancelRename();
+        defer gpa.free(new_name);
+        w.cancelRename();
+        w.reloadNow();
+        w.folder.selectNone();
+        if (w.folder.find(new_name)) |e| {
+            e.selected = true;
+            if (e.pos == null) e.pos = pos;
+        }
+        w.layout_dirty = true;
+        w.surface.redraw();
+    }
+
+    fn renameKey(w: *FolderWindow, k: anytype) void {
+        const r = &w.rename.?;
+        switch (k.sym) {
+            c.XKB_KEY_Return, c.XKB_KEY_KP_Enter, c.XKB_KEY_Tab => return w.commitRename(),
+            c.XKB_KEY_Escape => return w.cancelRename(),
+            else => {},
+        }
+        switch (r.field.key(k.sym, .{ .shift = k.mods.shift, .ctrl = k.mods.ctrl }, k.utf8)) {
+            .copy, .cut => |what| {
+                const text = r.field.selectedText();
+                if (text.len > 0) {
+                    const items = [_]display.PayloadItem{ .{ .mime = "text/plain;charset=utf-8", .data = text }, .{ .mime = "text/plain", .data = text } };
+                    w.app.disp.setSelection(.{ .items = &items });
+                    if (what == .cut) r.field.replaceSelection("");
+                }
+            },
+            .paste => w.app.disp.readSelection("text/plain;charset=utf-8", w, onPasteText),
+            else => {},
+        }
+        w.surface.redraw();
+    }
+
+    fn onPasteText(ctx: ?*anyopaque, data: []const u8) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        if (!w.app.windowAlive(w)) return;
+        const r = &(w.rename orelse return);
+        // A name is one line.
+        const line = std.mem.sliceTo(data, '\n');
+        r.field.paste(std.mem.trim(u8, line, "\r"));
+        w.surface.redraw();
+    }
+
+    // ---- input ----
+
+    fn input(ctx: *anyopaque, ev: display.Input) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        switch (ev) {
+            .motion => |p| w.motion(p.x, p.y),
+            .leave => {},
+            .press => |p| w.pressed(p.x, p.y, p.button, p.time),
+            .release => |p| w.released(p.x, p.y, p.button),
+            .scroll => |s| {
+                const step = w.metrics().cell_h;
+                const horizontal = s.horizontal or w.app.disp.mods.shift;
+                w.scrollBy(!horizontal, s.steps * if (w.state.view == .list) step * 3 else @divTrunc(step, 2));
+            },
+            .key => |k| w.keyPressed(k),
+            .focus => w.surface.redraw(),
+        }
+    }
+
+    fn motion(w: *FolderWindow, x: i32, y: i32) void {
+        w.mx = x;
+        w.my = y;
+        if (w.scroll_drag) |sd| return w.dragScroller(sd, x, y);
+        if (w.rename_drag) {
+            if (w.rename) |*r| r.field.drag(x - r.field.rect.x);
+            w.surface.redraw();
+            return;
+        }
+        const g = w.geometry();
+        const cp = w.toContent(g, x, y);
+        if (w.band) |*b| {
+            b.x1 = cp[0];
+            b.y1 = cp[1];
+            // Scroll when the band reaches the edge.
+            if (y < g.viewport.y) w.scroll_y -= 8 else if (y > g.viewport.y + g.viewport.h) w.scroll_y += 8;
+            w.clampScroll();
+            return w.updateBand();
+        }
+        const p = &(w.press orelse return);
+        if (p.dragged) return;
+        if (@abs(x - p.x) < drag_threshold and @abs(y - p.y) < drag_threshold) return;
+        p.dragged = true;
+        w.rename_at = null;
+        const pc = w.toContent(g, p.x, p.y);
+        if (p.slot) |slot| {
+            // Drag the selected items.
+            var paths = w.selectedPaths();
+            defer freePaths(&paths);
+            const e = &w.folder.entries.items[w.slots.items[slot].entry];
+            const px: u32 = @intFromFloat(@ceil(48 * w.surface.scale()));
+            const icon = w.app.iconFor(w.folder, e, px);
+            w.app.beginDrag(w, paths.items, icon, pc);
+        } else {
+            const base = gpa.alloc(bool, w.folder.entries.items.len) catch return;
+            for (w.folder.entries.items, 0..) |e, i| base[i] = (p.mods.ctrl or p.mods.shift) and e.selected;
+            w.band = .{ .x0 = pc[0], .y0 = pc[1], .x1 = cp[0], .y1 = cp[1], .base = base };
+            w.updateBand();
+        }
+    }
+
+    fn pressed(w: *FolderWindow, x: i32, y: i32, button: u32, time: u32) void {
+        w.mx = x;
+        w.my = y;
+        const app = w.app;
+        const mods = app.disp.mods;
+        const g = w.geometry();
+        if (w.rename) |*r| {
+            if (r.field.rect.contains(x, y) and button == c.BTN_LEFT) {
+                r.field.press(x - r.field.rect.x);
+                w.rename_drag = true;
+                w.surface.redraw();
+                return;
+            }
+            w.commitRename();
+        }
+        w.rename_at = null;
+        if (button == c.BTN_LEFT) {
+            if (g.vbar.contains(x, y)) return w.pressScroller(g.vbar, true, x, y);
+            if (g.hbar.contains(x, y)) return w.pressScroller(g.hbar, false, x, y);
+            if (g.path_button.contains(x, y)) return w.openPathMenu(g);
+            if (g.header) |h| if (h.contains(x, y)) return w.pressHeader(h, x);
+        }
+        if (!g.viewport.contains(x, y)) return;
+        const cp = w.toContent(g, x, y);
+        const hit = w.hitAt(cp[0], cp[1]);
+        if (button == c.BTN_RIGHT) {
+            if (hit) |h| {
+                const e = &w.folder.entries.items[w.slots.items[h.slot].entry];
+                if (!e.selected) w.selectSlot(h.slot, false);
+                w.itemMenu(x, y);
+            } else w.windowMenu(x, y);
+            return;
+        }
+        if (button == c.BTN_MIDDLE) {
+            // Tracker opens a folder with the middle button and closes this one.
+            if (hit) |h| {
+                w.selectSlot(h.slot, false);
+                w.run(cmd(.open_and_close), null);
+            }
+            return;
+        }
+        if (button != c.BTN_LEFT) return;
+        const extend = mods.shift or mods.ctrl;
+        if (hit) |h| {
+            const entry = w.slots.items[h.slot].entry;
+            const e = &w.folder.entries.items[entry];
+            const double = w.last_click_entry == entry and time -% w.last_click_time < double_click_ms;
+            w.last_click_entry = entry;
+            w.last_click_time = time;
+            if (double and !extend) {
+                w.last_click_entry = null;
+                w.folder.selectNone();
+                e.selected = true;
+                w.surface.redraw();
+                w.run(cmd(if (mods.alt) .open_and_close else .open), null);
+                return;
+            }
+            const was_sole = e.selected and w.folder.selectedCount() == 1;
+            if (extend) {
+                e.selected = !e.selected;
+            } else if (!e.selected) {
+                w.folder.selectNone();
+                e.selected = true;
+            }
+            w.press = .{ .x = x, .y = y, .slot = h.slot, .was_sole = was_sole, .on_label = h.on_label, .mods = mods };
+        } else {
+            w.last_click_entry = null;
+            if (!extend) w.folder.selectNone();
+            w.press = .{ .x = x, .y = y, .slot = null, .mods = mods };
+        }
+        w.surface.redraw();
+    }
+
+    fn released(w: *FolderWindow, x: i32, y: i32, button: u32) void {
+        _ = x;
+        _ = y;
+        if (button != c.BTN_LEFT) return;
+        w.scroll_drag = null;
+        w.rename_drag = false;
+        if (w.band) |b| {
+            gpa.free(b.base);
+            w.band = null;
+            w.surface.redraw();
+        }
+        const p = w.press orelse return;
+        w.press = null;
+        if (p.dragged) return;
+        const slot = p.slot orelse return;
+        if (slot >= w.slots.items.len) return;
+        const e = &w.folder.entries.items[w.slots.items[slot].entry];
+        if (p.mods.shift or p.mods.ctrl) return;
+        if (p.was_sole and p.on_label) {
+            // A click on the name of the selected item renames it, unless a
+            // second click makes it a double click.
+            if (w.rename_pending) |n| gpa.free(n);
+            w.rename_pending = gpa.dupeSentinel(u8, e.name, 0) catch null;
+            w.rename_at = ops.monotonicMs() + rename_delay_ms;
+            w.armTimer();
+            return;
+        }
+        // A click on one of several selected items selects it alone.
+        w.folder.selectNone();
+        e.selected = true;
+        w.surface.redraw();
+    }
+
+    /// A click on a list column's title sorts by it, or reverses the order.
+    fn pressHeader(w: *FolderWindow, h: Rect, x: i32) void {
+        var cx = h.x - w.scroll_x;
+        for (w.columns(w.geometry().viewport.w)) |col| {
+            if (x >= cx and x < cx + col.width) {
+                if (w.sort.key == col.key) w.sort.descending = !w.sort.descending else {
+                    w.sort.key = col.key;
+                    w.sort.descending = false;
+                }
+                w.layout_dirty = true;
+                w.surface.redraw();
+                return;
+            }
+            cx += col.width;
+        }
+    }
+
+    fn keyPressed(w: *FolderWindow, k: anytype) void {
+        const app = w.app;
+        if (app.menus.isOpen() and app.menus.key(k.sym)) return;
+        if (w.rename != null) return w.renameKey(k);
+        const m = k.mods;
+        if (m.ctrl) {
+            const C = Cmd;
+            const action: ?C = switch (k.sym) {
+                c.XKB_KEY_o, c.XKB_KEY_Down => if (m.alt) C.open_and_close else C.open,
+                c.XKB_KEY_Up => .open_parent,
+                c.XKB_KEY_i => .get_info,
+                c.XKB_KEY_e => .rename,
+                c.XKB_KEY_d => .duplicate,
+                c.XKB_KEY_l => .make_link,
+                c.XKB_KEY_x => .cut,
+                c.XKB_KEY_c => .copy,
+                c.XKB_KEY_v => .paste,
+                c.XKB_KEY_t => if (w.isTrash()) C.delete else C.trash,
+                c.XKB_KEY_a => .select_all,
+                c.XKB_KEY_1 => .view_icons,
+                c.XKB_KEY_2 => .view_mini,
+                c.XKB_KEY_3 => .view_list,
+                c.XKB_KEY_h => .toggle_hidden,
+                c.XKB_KEY_k => .clean_up,
+                c.XKB_KEY_n, c.XKB_KEY_N => .new_folder,
+                c.XKB_KEY_w => .close,
+                c.XKB_KEY_q => .quit,
+                c.XKB_KEY_r => .terminal,
+                else => null,
+            };
+            if (action) |a| w.run(cmd(a), null);
+            return;
+        }
+        switch (k.sym) {
+            c.XKB_KEY_Return, c.XKB_KEY_KP_Enter => w.run(cmd(if (m.alt) .open_and_close else .open), null),
+            c.XKB_KEY_F2 => w.run(cmd(.rename), null),
+            c.XKB_KEY_Delete => w.run(cmd(if (m.shift or w.isTrash()) .delete else .trash), null),
+            c.XKB_KEY_BackSpace => w.run(cmd(.open_parent), null),
+            c.XKB_KEY_Escape => {
+                w.folder.selectNone();
+                w.surface.redraw();
+            },
+            c.XKB_KEY_Menu, c.XKB_KEY_F10 => {
+                const g = w.geometry();
+                if (w.anySelected()) w.itemMenu(g.viewport.x + 20, g.viewport.y + 20) else w.windowMenu(g.viewport.x + 20, g.viewport.y + 20);
+            },
+            c.XKB_KEY_Left, c.XKB_KEY_Right, c.XKB_KEY_Up, c.XKB_KEY_Down => {
+                const d: [2]i32 = switch (k.sym) {
+                    c.XKB_KEY_Left => .{ -1, 0 },
+                    c.XKB_KEY_Right => .{ 1, 0 },
+                    c.XKB_KEY_Up => .{ 0, -1 },
+                    else => .{ 0, 1 },
+                };
+                if (w.neighbour(d[0], d[1])) |s| w.selectSlot(s, m.shift);
+            },
+            c.XKB_KEY_Home => if (w.slots.items.len > 0) w.selectSlot(0, false),
+            c.XKB_KEY_End => if (w.slots.items.len > 0) w.selectSlot(w.slots.items.len - 1, false),
+            c.XKB_KEY_Page_Up => w.scrollBy(true, -w.geometry().viewport.h),
+            c.XKB_KEY_Page_Down => w.scrollBy(true, w.geometry().viewport.h),
+            else => if (k.utf8.len > 0 and k.utf8[0] >= 0x20 and k.utf8[0] != 0x7f and !m.alt) w.typeAhead(k.utf8),
+        }
+    }
+
+    // ---- drag and drop ----
+
+    /// Where a drop at window point (x, y) would go: a folder's icon (by
+    /// entry index), or the window itself.
+    fn dropAt(w: *FolderWindow, x: i32, y: i32) struct { entry: ?usize, here: bool } {
+        const g = w.geometry();
+        if (!g.well.contains(x, y)) return .{ .entry = null, .here = false };
+        const own = if (w.app.drag) |d| d.origin == w else false;
+        const cp = w.toContent(g, x, y);
+        if (w.hitAt(cp[0], cp[1])) |h| {
+            const i = w.slots.items[h.slot].entry;
+            const e = &w.folder.entries.items[i];
+            const takes = e.isDir() or (w.folder.disks and e.target != null);
+            if (takes and !(own and e.selected)) return .{ .entry = i, .here = false };
+        }
+        return .{ .entry = null, .here = !w.folder.disks and !w.isTrash() or (w.isTrash() and !own) };
+    }
+
+    fn onDnd(ctx: *anyopaque, ev: display.Dnd) display.DndReply {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        const own = if (w.app.drag) |d| d.origin == w else false;
+        switch (ev) {
+            .enter, .motion => {
+                const p: [2]i32 = switch (ev) {
+                    .enter => |e| .{ e.x, e.y },
+                    .motion => |e| .{ e.x, e.y },
+                    else => unreachable,
+                };
+                const t = w.dropAt(p[0], p[1]);
+                w.drop_target = t.entry;
+                w.drop_here = t.here;
+                w.ghost = if (own and t.entry == null and w.state.view != .list and w.geometry().well.contains(p[0], p[1])) p else null;
+                w.surface.redraw();
+                if (t.entry != null) return .move;
+                if (own) return if (w.ghost != null) .move else .none;
+                return if (t.here) .copy else .none;
+            },
+            .leave => {
+                w.drop_target = null;
+                w.drop_here = false;
+                w.ghost = null;
+                w.surface.redraw();
+                return .none;
+            },
+            .drop => |d| {
+                defer {
+                    w.drop_target = null;
+                    w.drop_here = false;
+                    w.ghost = null;
+                    w.surface.redraw();
+                }
+                const t = w.dropAt(d.x, d.y);
+                if (own and t.entry == null) {
+                    // Icons moved within the window.
+                    if (w.state.view != .list) w.moveSelected(d.x, d.y);
+                    return d.action;
+                }
+                var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const dest: []const u8 = if (t.entry) |i| w.folder.entries.items[i].path(w.folder, &dest_buf) else if (t.here) w.folder.path else return .none;
+                var parsed: std.ArrayList([:0]u8) = .empty;
+                defer {
+                    for (parsed.items) |p| gpa.free(p);
+                    parsed.deinit(gpa);
+                }
+                var list: std.ArrayList([]const u8) = .empty;
+                defer list.deinit(gpa);
+                if (w.app.drag) |drag| {
+                    for (drag.paths.items) |p| list.append(gpa, p) catch {};
+                } else if (d.uris) |u| {
+                    parsed = ops.parseUriList(u);
+                    for (parsed.items) |p| list.append(gpa, p) catch {};
+                }
+                w.app.dropFiles(list.items, dest, d.action);
+                return d.action;
+            },
+        }
+    }
+
+    /// Moves the selected icons by how far the pointer went since the press.
+    fn moveSelected(w: *FolderWindow, x: i32, y: i32) void {
+        const d = w.app.drag orelse return;
+        const g = w.geometry();
+        const cp = w.toContent(g, x, y);
+        const dx = cp[0] - d.press[0];
+        const dy = cp[1] - d.press[1];
+        for (w.slots.items) |s| {
+            const e = &w.folder.entries.items[s.entry];
+            if (!e.selected) continue;
+            e.pos = .{ s.x + dx, s.y + dy };
+            w.state.setPlace(w.state.view, e.name, .{ .x = s.x + dx, .y = s.y + dy });
+        }
+        w.layout_dirty = true;
+    }
+
+    // ---- commands ----
+
+    fn target(w: *FolderWindow) menu.Target {
+        return .{ .ctx = w, .run = runCmd };
+    }
+
+    fn runCmd(ctx: *anyopaque, c_: u32, arg: ?[]const u8) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        if (!w.app.windowAlive(w)) return;
+        w.run(c_, arg);
+    }
+
+    pub fn run(w: *FolderWindow, c_: u32, arg: ?[]const u8) void {
+        const app = w.app;
+        const f = w.folder;
+        var sel = w.selectedPaths();
+        defer freePaths(&sel);
+        const which: Cmd = @fromBackingInt(@intCast(c_));
+        switch (which) {
+            .none => {},
+            .open, .open_and_close => {
+                for (w.slots.items) |s| {
+                    const e = &f.entries.items[s.entry];
+                    if (!e.selected) continue;
+                    var pb: [std.fs.max_path_bytes]u8 = undefined;
+                    const p = e.path(f, &pb);
+                    if (e.isDir() or e.target != null) _ = app.openFolder(p) else app.openFile(p, e.mime);
+                }
+                if (which == .open_and_close and sel.items.len > 0) w.closeLater();
+            },
+            .open_path => if (arg) |p| app.openPath(p),
+            .open_with => if (arg) |id| if (app.apps.find(id)) |a| {
+                app.apps.launch(a, sel.items, f.path);
+            },
+            .set_default => if (arg) |id| if (w.soleSelected()) |e| {
+                app.apps.setDefault(e.mime orelse return, id);
+            },
+            .get_info => {
+                if (sel.items.len == 0) return panels.info(app, f.path);
+                for (sel.items) |p| panels.info(app, p);
+            },
+            .folder_info => if (!f.disks) panels.info(app, f.path),
+            .rename => if (w.soleSelected()) |e| w.startRename(e.name),
+            .duplicate => app.startJob(.duplicate, sel.items, null),
+            .make_link => app.startJob(.link, sel.items, f.path),
+            .cut, .copy => app.setClipboard(sel.items, which == .cut),
+            .paste => if (!f.disks) app.paste(f.path),
+            .paste_into => if (arg) |p| app.paste(p),
+            .trash => {
+                if (w.isTrash()) return w.run(cmd(.delete), null);
+                if (f.disks) return;
+                app.startJob(.trash, sel.items, null);
+            },
+            .delete => {
+                if (sel.items.len == 0 or f.disks) return;
+                var mb: [700]u8 = undefined;
+                const msg = if (sel.items.len == 1)
+                    std.fmt.bufPrint(&mb, "Delete \u{201c}{s}\u{201d} for ever? It cannot be brought back.", .{std.fs.path.basename(sel.items[0])}) catch ""
+                else
+                    std.fmt.bufPrint(&mb, "Delete these {d} items for ever? They cannot be brought back.", .{sel.items.len}) catch "";
+                panels.confirm(app, "Delete", msg, "Delete", .{ .kind = .delete, .paths = sel.items });
+            },
+            .restore => if (w.isTrash()) app.startJob(.restore, sel.items, null),
+            .empty_trash => app.emptyTrash(),
+            .unmount => if (w.soleSelected()) |e| if (e.device) |dev| {
+                apps_spawn(&.{ "udisksctl", "unmount", "-b", dev });
+            },
+            .new_folder => w.newFolder(),
+            .new_from_template => if (arg) |p| {
+                const one = [_][]const u8{p};
+                app.startJob(.copy, &one, f.path);
+            },
+            .view_icons, .view_mini, .view_list => w.setView(switch (which) {
+                .view_icons => .icons,
+                .view_mini => .mini,
+                else => .list,
+            }),
+            .toggle_hidden => {
+                f.show_hidden = !f.show_hidden;
+                if (!f.show_hidden) for (f.entries.items) |*e| if (e.hidden) {
+                    e.selected = false;
+                };
+                w.layout_dirty = true;
+            },
+            .sort_name, .sort_size, .sort_modified, .sort_kind => {
+                w.sort.key = switch (which) {
+                    .sort_name => .name,
+                    .sort_size => .size,
+                    .sort_modified => .modified,
+                    else => .kind,
+                };
+                w.layout_dirty = true;
+            },
+            .sort_reverse => {
+                w.sort.descending = !w.sort.descending;
+                w.layout_dirty = true;
+            },
+            .clean_up => {
+                // Back into the grid, in the sort order.
+                w.state.clearPlaces(w.state.view);
+                for (f.entries.items) |*e| e.pos = null;
+                w.scroll_x = 0;
+                w.scroll_y = 0;
+                w.layout_dirty = true;
+            },
+            .select_all => {
+                for (w.slots.items) |s| f.entries.items[s.entry].selected = true;
+            },
+            .open_parent => {
+                if (f.disks) return;
+                const parent: []const u8 = if (std.mem.eql(u8, f.path, "/")) Folder.disks_path else std.fs.path.dirname(f.path) orelse return;
+                const pw = app.openFolder(parent) orelse return;
+                pw.selectOnlyName(std.fs.path.basename(f.path));
+                if (app.disp.mods.alt) w.closeLater();
+            },
+            .open_disks => _ = app.openFolder(Folder.disks_path),
+            .terminal => app.terminal(if (f.disks) app.home else f.path),
+            .close => w.closeLater(),
+            .quit => app.quit(),
+        }
+        if (app.windowAlive(w)) w.surface.redraw();
+    }
+
+    fn setView(w: *FolderWindow, v: View) void {
+        if (w.state.view == v) return;
+        w.state.view = v;
+        for (w.folder.entries.items) |*e| e.pos = null;
+        w.applyPlaces();
+        w.scroll_x = 0;
+        w.scroll_y = 0;
+        w.layout_dirty = true;
+        w.layoutIfNeeded();
+        w.revealSelection();
+    }
+
+    /// Makes \"New Folder\" and starts renaming it, where the pointer is
+    /// when it is over the window.
+    fn newFolder(w: *FolderWindow) void {
+        const f = w.folder;
+        if (f.disks or w.isTrash()) return;
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        var path = ops.join(&pb, f.path, "New Folder");
+        if (ops.exists(path)) path = ops.uniqueName(&pb, f.path, "New Folder", "");
+        if (c.mkdir(path.ptr, 0o777) != 0) {
+            var mb: [400]u8 = undefined;
+            w.app.alert("Cannot Make Folder", std.fmt.bufPrint(&mb, "A folder cannot be made here: {s}.", .{std.mem.span(c.strerror(std.c._errno().*))}) catch "A folder cannot be made here.");
+            return;
+        }
+        const name = std.fs.path.basename(path);
+        w.reloadNow();
+        w.folder.selectNone();
+        const g = w.geometry();
+        if (w.folder.find(name)) |e| {
+            e.selected = true;
+            if (w.state.view != .list and g.viewport.contains(w.mx, w.my)) {
+                const m = w.metrics();
+                const cp = w.toContent(g, w.mx, w.my);
+                e.pos = .{ cp[0] - @divTrunc(m.cell_w, 2), cp[1] - @divTrunc(m.icon, 2) - 4 };
+                w.state.setPlace(w.state.view, name, .{ .x = e.pos.?[0], .y = e.pos.?[1] });
+            }
+        }
+        w.layout_dirty = true;
+        w.layoutIfNeeded();
+        w.startRename(name);
+    }
+
+    // ---- menus ----
+
+    /// The menu of the selected items.
+    fn itemMenu(w: *FolderWindow, x: i32, y: i32) void {
+        const app = w.app;
+        const f = w.folder;
+        const a = app.menus.alloc();
+        app.menus.close();
+        var items: std.ArrayList(menu.Item) = .empty;
+        const n = f.selectedCount();
+        const sole = w.soleSelected();
+        const trash = w.isTrash();
+        items.append(a, .{ .label = "Open", .key = "Ctrl+O", .cmd = cmd(.open) }) catch {};
+        if (sole) |e| if (!e.isDir() and e.target == null and !trash) {
+            const m = e.mime orelse mime_mod.unknown;
+            const list = app.apps.forMime(&app.db, m);
+            defer gpa.free(list);
+            var with: std.ArrayList(menu.Item) = .empty;
+            var defaults: std.ArrayList(menu.Item) = .empty;
+            for (list, 0..) |ap, i| {
+                const icon = if (ap.icon) |nm| app.appIcon(nm) else null;
+                with.append(a, .{ .label = ap.name, .cmd = cmd(.open_with), .arg = ap.id, .icon = icon, .key = if (i == 0) "Default" else null }) catch {};
+                defaults.append(a, .{ .label = ap.name, .cmd = cmd(.set_default), .arg = ap.id, .icon = icon, .check = i == 0 }) catch {};
+            }
+            with.append(a, .{ .label = "Other", .sub = app.otherApps(a) }) catch {};
+            with.append(a, .{ .label = "Make Default", .sub = defaults.items, .enabled = defaults.items.len > 0 }) catch {};
+            items.append(a, .{ .label = "Open With", .sub = with.items }) catch {};
+        };
+        if (sole) |e| if (e.isDir() and !f.disks) {
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const p = a.dupe(u8, e.path(f, &pb)) catch "";
+            items.append(a, .{ .label = "Contents", .nav = p }) catch {};
+        };
+        items.append(a, .{ .label = "Get Info", .key = "Ctrl+I", .cmd = cmd(.get_info) }) catch {};
+        if (f.disks) {
+            if (sole) |e| if (e.device != null) items.append(a, .{ .label = "Unmount", .cmd = cmd(.unmount) }) catch {};
+            if (sole) |e| if (std.mem.eql(u8, e.name, "Trash")) items.append(a, .{ .label = "Empty Trash", .cmd = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
+        } else if (trash) {
+            items.append(a, .{ .label = "Restore", .cmd = cmd(.restore) }) catch {};
+            items.append(a, .{ .label = "Delete", .key = "Delete", .cmd = cmd(.delete) }) catch {};
+        } else {
+            items.append(a, .{ .label = "Rename", .key = "F2", .cmd = cmd(.rename), .enabled = n == 1 }) catch {};
+            items.append(a, .{ .label = "Duplicate", .key = "Ctrl+D", .cmd = cmd(.duplicate) }) catch {};
+            items.append(a, .{ .label = "Make Link", .key = "Ctrl+L", .cmd = cmd(.make_link) }) catch {};
+            items.append(a, .{ .label = "Cut", .key = "Ctrl+X", .cmd = cmd(.cut) }) catch {};
+            items.append(a, .{ .label = "Copy", .key = "Ctrl+C", .cmd = cmd(.copy) }) catch {};
+            if (sole) |e| if (e.isDir()) {
+                var pb: [std.fs.max_path_bytes]u8 = undefined;
+                items.append(a, .{ .label = "Paste Into", .cmd = cmd(.paste_into), .arg = a.dupe(u8, e.path(f, &pb)) catch "", .enabled = app.canPaste() }) catch {};
+            };
+            items.append(a, .{ .label = "Move to Trash", .key = "Delete", .cmd = cmd(.trash) }) catch {};
+        }
+        var tb: [64]u8 = undefined;
+        const heading: []const u8 = if (sole) |e| a.dupe(u8, e.name) catch "" else std.fmt.bufPrint(&tb, "{d} Items", .{n}) catch "";
+        app.menus.open(w.surface, x, y, a.dupe(u8, heading) catch heading, items.items, w.target());
+    }
+
+    /// The window's own menu, NeXT style: what to make, how to show the
+    /// folder, and where to go.
+    fn windowMenu(w: *FolderWindow, x: i32, y: i32) void {
+        const app = w.app;
+        const f = w.folder;
+        const a = app.menus.alloc();
+        app.menus.close();
+        const v = w.state.view;
+        var items: std.ArrayList(menu.Item) = .empty;
+        const plain = !f.disks and !w.isTrash();
+        if (plain) {
+            items.append(a, .{ .label = "New Folder", .key = "Ctrl+N", .cmd = cmd(.new_folder) }) catch {};
+            if (app.templates) |t| items.append(a, .{ .label = "New from Template", .sub = templateItems(app, a, t) }) catch {};
+            items.append(a, .{ .label = "Paste", .key = "Ctrl+V", .cmd = cmd(.paste), .enabled = app.canPaste() }) catch {};
+        }
+        if (w.isTrash()) items.append(a, .{ .label = "Empty Trash", .cmd = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
+        items.append(a, .{ .label = "Select All", .key = "Ctrl+A", .cmd = cmd(.select_all) }) catch {};
+        const views = a.dupe(menu.Item, &.{
+            .{ .label = "Icons", .key = "Ctrl+1", .cmd = cmd(.view_icons), .check = v == .icons },
+            .{ .label = "Mini Icons", .key = "Ctrl+2", .cmd = cmd(.view_mini), .check = v == .mini },
+            .{ .label = "List", .key = "Ctrl+3", .cmd = cmd(.view_list), .check = v == .list },
+        }) catch &.{};
+        items.append(a, .{ .label = "View", .sub = views }) catch {};
+        if (!f.disks) {
+            const k = w.sort.key;
+            const sorts = a.dupe(menu.Item, &.{
+                .{ .label = "Name", .cmd = cmd(.sort_name), .check = k == .name },
+                .{ .label = "Size", .cmd = cmd(.sort_size), .check = k == .size },
+                .{ .label = "Modified", .cmd = cmd(.sort_modified), .check = k == .modified },
+                .{ .label = "Kind", .cmd = cmd(.sort_kind), .check = k == .kind },
+                .{ .label = "Reverse Order", .cmd = cmd(.sort_reverse), .check = w.sort.descending },
+            }) catch &.{};
+            items.append(a, .{ .label = "Arrange By", .sub = sorts }) catch {};
+            items.append(a, .{ .label = "Show Hidden Files", .key = "Ctrl+H", .cmd = cmd(.toggle_hidden), .check = f.show_hidden }) catch {};
+        }
+        if (v != .list) items.append(a, .{ .label = "Clean Up", .key = "Ctrl+K", .cmd = cmd(.clean_up) }) catch {};
+        if (!f.disks) items.append(a, .{ .label = "Folder Info", .cmd = cmd(.folder_info) }) catch {};
+        const go = a.dupe(menu.Item, &.{
+            .{ .label = "Disks", .cmd = cmd(.open_disks) },
+            .{ .label = "Home", .cmd = cmd(.open_path), .arg = app.home, .nav = app.home },
+            .{ .label = "File System", .cmd = cmd(.open_path), .arg = "/", .nav = "/" },
+            .{ .label = "Trash", .cmd = cmd(.open_path), .arg = app.trash_files },
+        }) catch &.{};
+        items.append(a, .{ .label = "Go", .sub = go }) catch {};
+        if (!f.disks) items.append(a, .{ .label = "Open Parent", .key = "Ctrl+Up", .cmd = cmd(.open_parent) }) catch {};
+        items.append(a, .{ .label = "Open Terminal Here", .key = "Ctrl+R", .cmd = cmd(.terminal) }) catch {};
+        items.append(a, .{ .label = "Close", .key = "Ctrl+W", .cmd = cmd(.close) }) catch {};
+        items.append(a, .{ .label = "Quit", .key = "Ctrl+Q", .cmd = cmd(.quit) }) catch {};
+        var tb: [256]u8 = undefined;
+        app.menus.open(w.surface, x, y, a.dupe(u8, w.title(&tb)) catch "Folder", items.items, w.target());
+    }
+
+    /// The menu under the path button: the folder's parents, each
+    /// cascading into its contents, as Tracker's window title does.
+    fn openPathMenu(w: *FolderWindow, g: Geometry) void {
+        const app = w.app;
+        const a = app.menus.alloc();
+        app.menus.close();
+        var items: std.ArrayList(menu.Item) = .empty;
+        if (!w.folder.disks) {
+            var p: []const u8 = w.folder.path;
+            while (true) {
+                const label = if (std.mem.eql(u8, p, "/")) "File System" else if (std.mem.eql(u8, p, app.home)) "Home" else std.fs.path.basename(p);
+                const pz = a.dupe(u8, p) catch break;
+                items.append(a, .{ .label = label, .cmd = cmd(.open_path), .arg = pz, .nav = pz, .icon = app.folderIcon(p, 32) }) catch {};
+                p = std.fs.path.dirname(p) orelse break;
+            }
+        }
+        items.append(a, .{ .label = "Disks", .cmd = cmd(.open_disks), .icon = app.icons.get("drive-harddisk", 32) }) catch {};
+        w.path_menu_open = true;
+        const pb = g.path_button;
+        var tb: [256]u8 = undefined;
+        app.menus.open(w.surface, pb.x, pb.y + pb.h, a.dupe(u8, w.title(&tb)) catch null, items.items, w.target());
+    }
+};
+
+/// The Templates folder's files, for New from Template.
+fn templateItems(app: *App, a: std.mem.Allocator, dir: []const u8) []const menu.Item {
+    var items: std.ArrayList(menu.Item) = .empty;
+    const z = a.dupeSentinel(u8, dir, 0) catch return &.{};
+    const dh = c.opendir(z.ptr) orelse return &.{};
+    defer _ = c.closedir(dh);
+    while (c.readdir(dh)) |de| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
+        if (name.len == 0 or name[0] == '.') continue;
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const full = a.dupeSentinel(u8, ops.join(&pb, dir, name), 0) catch continue;
+        const m = app.db.byName(name) orelse mime_mod.plain;
+        items.append(a, .{ .label = a.dupe(u8, name) catch continue, .cmd = cmd(.new_from_template), .arg = full, .icon = app.icons.forMime(&app.db, m, 32) }) catch {};
+    }
+    if (items.items.len == 0) items.append(a, .{ .label = "(no templates)", .enabled = false }) catch {};
+    return items.items;
+}
+
+fn apps_spawn(argv: []const []const u8) void {
+    @import("apps.zig").spawn(argv, null);
+}
+
+fn intersects(r: Rect, x0: i32, y0: i32, x1: i32, y1: i32) bool {
+    return r.x < x1 and r.x + r.w > x0 and r.y < y1 and r.y + r.h > y0;
+}
+
+/// Fills the part of a rectangle inside `clip`.
+fn fillIn(cv: font.Canvas, clip: Rect, x: i32, y: i32, w: i32, h: i32, col: Rgb) void {
+    const x0 = @max(x, clip.x);
+    const y0 = @max(y, clip.y);
+    const x1 = @min(x + w, clip.x + clip.w);
+    const y1 = @min(y + h, clip.y + clip.h);
+    if (x1 > x0 and y1 > y0) wings.fill(cv, x0, y0, x1 - x0, y1 - y0, col);
+}

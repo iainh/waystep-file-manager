@@ -20,6 +20,8 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <pthread.h>
 #include <linux/input-event-codes.h>
 #include <wayland-client.h>
