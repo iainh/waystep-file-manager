@@ -53,10 +53,10 @@ zig build            # zig-out/bin/waystep-file-manager
 zig build test
 ```
 
-## Known limitation
+## Dragging
 
-Dragging icons between windows needs the compositor to support Wayland
-drag and drop, or to keep a held button's release with the window it was
-pressed in. WayStep currently does neither, so drops onto another window
-are lost there. Dragging icons within a window works, and Cut, Copy, Paste
-and Move to Trash do the same work from the menus.
+Dragging icons onto a folder or another window moves them there, or
+copies them to another file system; Ctrl copies and Alt makes links. Drags
+use Wayland drag and drop, so files can be dropped into other programs
+too. On a compositor without it, drags between the file manager's own
+windows are followed by hand.

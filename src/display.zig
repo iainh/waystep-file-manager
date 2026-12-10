@@ -633,6 +633,9 @@ pub const Display = struct {
     manual_drag: bool = false,
     /// The file manager's own drag is under way, either way.
     dragging: bool = false,
+    /// The compositor showed it took the drag: the pointer left for it,
+    /// or a surface was told of it.
+    compositor_drag: bool = false,
     /// Told when the file manager's own drag ends, dropped or not.
     drag_done: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void } = null,
     drag_icon: ?*c.struct_wl_surface = null,
@@ -943,6 +946,19 @@ pub const Display = struct {
         c.wl_data_source_set_actions(s.proxy, c.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | c.WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
         if (icon) |img| d.makeDragIcon(img, hx, hy);
         c.wl_data_device_start_drag(dev, s.proxy, origin.wl, d.drag_icon, d.input_serial);
+        // The compositor answers start_drag before this sync: when it has
+        // not taken the drag by then, it ignored it.
+        d.compositor_drag = false;
+        const cb = c.wl_display_sync(d.display);
+        _ = c.wl_callback_add_listener(cb, &drag_sync_listener, d);
+    }
+
+    const drag_sync_listener: c.struct_wl_callback_listener = .{ .done = onDragSync };
+
+    fn onDragSync(data: ?*anyopaque, cb: ?*c.struct_wl_callback, _: u32) callconv(.c) void {
+        const d: *Display = @ptrCast(@alignCast(data));
+        c.wl_callback_destroy(cb);
+        if (d.dragging and !d.compositor_drag) d.manualDrag();
     }
 
     fn makeDragIcon(d: *Display, img: *raster.Image, hx: i32, hy: i32) void {
@@ -1003,7 +1019,8 @@ pub const Display = struct {
     /// Sends a drag event to `s` and shows its answer with the cursor.
     fn dndTo(d: *Display, s: *Surface, ev: Dnd) void {
         const f = s.handler.dnd orelse return;
-        const reply = f(s.handler.ctx, ev);
+        // The file manager's own drags take their action from the keys.
+        const reply = d.keysAction(f(s.handler.ctx, ev));
         if (d.manual_drag) s.setCursor(switch (reply) {
             .none => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP,
             .copy => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY,
@@ -1159,7 +1176,6 @@ pub const Display = struct {
         d.pointer_y = fixed(y);
         const s = d.pointer_focus orelse return;
         s.setCursor(c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
-        if (d.dragging) d.manualDrag();
         if (d.manual_drag) return d.dndTo(s, .{ .enter = .{ .x = d.pointer_x, .y = d.pointer_y } });
         d.send(s, .{ .motion = .{ .x = d.pointer_x, .y = d.pointer_y } });
     }
@@ -1168,6 +1184,7 @@ pub const Display = struct {
         const d: *Display = @ptrCast(@alignCast(data));
         const s = d.pointer_focus;
         d.pointer_focus = null;
+        if (d.dragging and !d.manual_drag) d.compositor_drag = true;
         if (d.manual_drag) {
             if (s) |t| d.dndTo(t, .leave);
             return;
@@ -1179,7 +1196,6 @@ pub const Display = struct {
         const d: *Display = @ptrCast(@alignCast(data));
         d.pointer_x = fixed(x);
         d.pointer_y = fixed(y);
-        if (d.dragging) d.manualDrag();
         if (d.manual_drag) {
             if (d.pointer_focus) |s| d.dndTo(s, .{ .motion = .{ .x = d.pointer_x, .y = d.pointer_y } });
             return;
@@ -1210,6 +1226,15 @@ pub const Display = struct {
         } else {
             d.send(d.pointer_focus, .{ .release = .{ .x = d.pointer_x, .y = d.pointer_y, .button = button } });
         }
+    }
+
+    /// What the modifiers make of `a`, a drop the target takes, during the
+    /// file manager's own drag.
+    fn keysAction(d: *const Display, a: Action) Action {
+        if (a == .none or !d.dragging) return a;
+        if (d.mods.alt or (d.mods.ctrl and d.mods.shift)) return .link;
+        if (d.mods.ctrl) return .copy;
+        return a;
     }
 
     /// The action a manual drop takes from the modifiers: Ctrl copies,
@@ -1372,6 +1397,7 @@ pub const Display = struct {
 
     fn onDndEnter(data: ?*anyopaque, _: ?*c.struct_wl_data_device, serial: u32, wls: ?*c.struct_wl_surface, x: c.wl_fixed_t, y: c.wl_fixed_t, proxy: ?*c.struct_wl_data_offer) callconv(.c) void {
         const d: *Display = @ptrCast(@alignCast(data));
+        if (d.dragging and !d.manual_drag) d.compositor_drag = true;
         if (d.dnd_offer) |o| o.destroy();
         d.dnd_offer = d.claim(proxy);
         d.dnd_serial = serial;
@@ -1421,7 +1447,7 @@ pub const Display = struct {
         if (d.drag_source != null) {
             // The file manager's own drag: its source knows the files.
             // Reading them through the pipe would wait on this very loop.
-            if (s.handler.dnd) |f| _ = f(s.handler.ctx, .{ .drop = .{ .x = d.dnd_x, .y = d.dnd_y, .uris = null, .action = action } });
+            if (s.handler.dnd) |f| _ = f(s.handler.ctx, .{ .drop = .{ .x = d.dnd_x, .y = d.dnd_y, .uris = null, .action = d.keysAction(action) } });
             c.wl_data_offer_finish(o.proxy);
             o.destroy();
             return;
