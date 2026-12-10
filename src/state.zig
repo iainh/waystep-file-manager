@@ -1,0 +1,252 @@
+//! What each folder's window remembers, as Tracker keeps it in a folder's
+//! attributes: its size, view, sort order, whether hidden files show, and
+//! where each icon sits in the two icon views. Linux file systems cannot
+//! all hold extended attributes, so it is kept in a small text file per
+//! folder under $XDG_STATE_HOME/waystep/FileManager, named by a hash of
+//! the folder's path:
+//!
+//!     path /home/me/Pictures
+//!     size 560 420
+//!     view icons
+//!     sort name ascending
+//!     hidden no
+//!     icon 24 16 holiday.jpg
+//!     mini 8 4 holiday.jpg
+//!
+//! Names come last on their line, with "\n" and "\\" escaped.
+
+const std = @import("std");
+const c = @import("c");
+
+const gpa = std.heap.c_allocator;
+
+pub const View = enum { icons, mini, list };
+pub const SortKey = @import("folder.zig").SortKey;
+
+pub const Place = struct { x: i32, y: i32 };
+
+pub const State = struct {
+    width: i32 = 0,
+    height: i32 = 0,
+    view: View = .icons,
+    sort: SortKey = .name,
+    descending: bool = false,
+    hidden: bool = false,
+    /// Names (owned) to places, one map per icon view.
+    icons: std.StringHashMapUnmanaged(Place) = .empty,
+    mini: std.StringHashMapUnmanaged(Place) = .empty,
+
+    pub fn deinit(s: *State) void {
+        inline for (.{ &s.icons, &s.mini }) |m| {
+            var it = m.keyIterator();
+            while (it.next()) |k| gpa.free(k.*);
+            m.deinit(gpa);
+        }
+    }
+
+    pub fn places(s: *State, view: View) *std.StringHashMapUnmanaged(Place) {
+        return if (view == .mini) &s.mini else &s.icons;
+    }
+
+    pub fn setPlace(s: *State, view: View, name: []const u8, p: Place) void {
+        const m = s.places(view);
+        if (m.getPtr(name)) |v| {
+            v.* = p;
+            return;
+        }
+        const k = gpa.dupe(u8, name) catch return;
+        m.put(gpa, k, p) catch gpa.free(k);
+    }
+
+    pub fn clearPlaces(s: *State, view: View) void {
+        const m = s.places(view);
+        var it = m.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        m.clearRetainingCapacity();
+    }
+
+    /// Forgets the places of names not in `keep`.
+    pub fn prune(s: *State, keep: *const std.StringHashMapUnmanaged(void)) void {
+        inline for (.{ &s.icons, &s.mini }) |m| {
+            var dead: std.ArrayList([]const u8) = .empty;
+            defer dead.deinit(gpa);
+            var it = m.keyIterator();
+            while (it.next()) |k| if (!keep.contains(k.*)) dead.append(gpa, k.*) catch {};
+            for (dead.items) |k| {
+                _ = m.remove(k);
+                gpa.free(k);
+            }
+        }
+    }
+
+    pub fn parse(data: []const u8) State {
+        var s: State = .{};
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            var it = std.mem.tokenizeScalar(u8, line, ' ');
+            const key = it.next() orelse continue;
+            if (std.mem.eql(u8, key, "size")) {
+                s.width = std.fmt.parseInt(i32, it.next() orelse continue, 10) catch 0;
+                s.height = std.fmt.parseInt(i32, it.next() orelse continue, 10) catch 0;
+            } else if (std.mem.eql(u8, key, "view")) {
+                s.view = std.meta.stringToEnum(View, it.next() orelse continue) orelse .icons;
+            } else if (std.mem.eql(u8, key, "sort")) {
+                s.sort = std.meta.stringToEnum(SortKey, it.next() orelse continue) orelse .name;
+                s.descending = std.mem.eql(u8, it.next() orelse "", "descending");
+            } else if (std.mem.eql(u8, key, "hidden")) {
+                s.hidden = std.mem.eql(u8, it.next() orelse "", "yes");
+            } else if (std.mem.eql(u8, key, "icon") or std.mem.eql(u8, key, "mini")) {
+                const x = std.fmt.parseInt(i32, it.next() orelse continue, 10) catch continue;
+                const y = std.fmt.parseInt(i32, it.next() orelse continue, 10) catch continue;
+                // The name is the rest of the line after the third space.
+                var spaces: usize = 0;
+                var start: usize = line.len;
+                for (line, 0..) |ch, i| if (ch == ' ') {
+                    spaces += 1;
+                    if (spaces == 3) {
+                        start = i + 1;
+                        break;
+                    }
+                };
+                if (start >= line.len) continue;
+                var nbuf: [1024]u8 = undefined;
+                const name = unescape(line[start..], &nbuf) orelse continue;
+                s.setPlace(if (key[0] == 'm') .mini else .icons, name, .{ .x = x, .y = y });
+            }
+        }
+        return s;
+    }
+
+    pub fn write(s: *const State, w: *std.Io.Writer, path: []const u8) !void {
+        try w.print("path ", .{});
+        try writeEscaped(w, path);
+        try w.print("\nsize {d} {d}\nview {t}\nsort {t} {s}\nhidden {s}\n", .{
+            s.width,                                         s.height,                      s.view, s.sort,
+            if (s.descending) "descending" else "ascending", if (s.hidden) "yes" else "no",
+        });
+        inline for (.{ .{ "icon", &s.icons }, .{ "mini", &s.mini } }) |e| {
+            var it = e[1].iterator();
+            while (it.next()) |kv| {
+                try w.print("{s} {d} {d} ", .{ e[0], kv.value_ptr.x, kv.value_ptr.y });
+                try writeEscaped(w, kv.key_ptr.*);
+                try w.writeByte('\n');
+            }
+        }
+    }
+};
+
+fn writeEscaped(w: *std.Io.Writer, s: []const u8) !void {
+    for (s) |ch| switch (ch) {
+        '\n' => try w.writeAll("\\n"),
+        '\\' => try w.writeAll("\\\\"),
+        else => try w.writeByte(ch),
+    };
+}
+
+fn unescape(s: []const u8, buf: []u8) ?[]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (n >= buf.len) return null;
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1;
+            buf[n] = if (s[i] == 'n') '\n' else s[i];
+        } else buf[n] = s[i];
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+/// Where the folders' states live.
+pub const Store = struct {
+    dir: [:0]u8,
+    io: std.Io,
+
+    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) Store {
+        const base = if (env.get("XDG_STATE_HOME")) |x| (if (x.len > 0 and x[0] == '/') x else null) else null;
+        const dir = if (base) |b|
+            std.fmt.allocPrintSentinel(gpa, "{s}/waystep/FileManager", .{b}, 0) catch unreachable
+        else
+            std.fmt.allocPrintSentinel(gpa, "{s}/.local/state/waystep/FileManager", .{home}, 0) catch unreachable;
+        makePath(dir);
+        return .{ .dir = dir, .io = io };
+    }
+
+    fn fileFor(st: *const Store, path: []const u8, buf: []u8) [:0]const u8 {
+        const h = std.hash.Wyhash.hash(0x57a7, path);
+        return std.fmt.bufPrintSentinel(buf, "{s}/{x:0>16}", .{ st.dir, h }, 0) catch "";
+    }
+
+    /// The state of the folder at `path`, or the defaults.
+    pub fn load(st: *const Store, path: []const u8) State {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const file = st.fileFor(path, &buf);
+        const data = std.Io.Dir.cwd().readFileAlloc(st.io, file, gpa, .limited(4 << 20)) catch return .{};
+        defer gpa.free(data);
+        // A hash collision leaves another folder's state: ignore it.
+        const first = std.mem.sliceTo(data, '\n');
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        if (!std.mem.startsWith(u8, first, "path ")) return .{};
+        const saved = unescape(first[5..], &pbuf) orelse return .{};
+        if (!std.mem.eql(u8, saved, path)) return .{};
+        return State.parse(data);
+    }
+
+    /// Saves it, through a temporary file renamed into place.
+    pub fn save(st: *const Store, path: []const u8, s: *const State) void {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        s.write(&out.writer, path) catch return;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const file = st.fileFor(path, &buf);
+        var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const tmp = std.fmt.bufPrintSentinel(&tbuf, "{s}.tmp", .{file}, 0) catch return;
+        const fd = c.open(tmp.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
+        if (fd < 0) return;
+        const data = out.written();
+        var off: usize = 0;
+        while (off < data.len) {
+            const n = c.write(fd, data.ptr + off, data.len - off);
+            if (n <= 0) break;
+            off += @intCast(n);
+        }
+        _ = c.close(fd);
+        if (off == data.len) _ = c.rename(tmp.ptr, file.ptr) else _ = c.unlink(tmp.ptr);
+    }
+};
+
+/// mkdir -p.
+pub fn makePath(path: [:0]const u8) void {
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    var i: usize = 1;
+    while (i <= path.len) : (i += 1) {
+        if (i == path.len or buf[i] == '/') {
+            const saved = buf[i];
+            buf[i] = 0;
+            _ = c.mkdir(&buf, 0o755);
+            buf[i] = saved;
+        }
+    }
+}
+
+test "state round trip" {
+    var s: State = .{ .width = 500, .height = 300, .view = .mini, .sort = .size, .descending = true, .hidden = true };
+    defer s.deinit();
+    s.setPlace(.icons, "a b.txt", .{ .x = 10, .y = -4 });
+    s.setPlace(.mini, "line\nbreak\\x", .{ .x = 3, .y = 7 });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try s.write(&out.writer, "/tmp/x");
+    var r = State.parse(out.written());
+    defer r.deinit();
+    try std.testing.expectEqual(@as(i32, 500), r.width);
+    try std.testing.expectEqual(View.mini, r.view);
+    try std.testing.expectEqual(SortKey.size, r.sort);
+    try std.testing.expect(r.descending and r.hidden);
+    try std.testing.expectEqual(Place{ .x = 10, .y = -4 }, r.icons.get("a b.txt").?);
+    try std.testing.expectEqual(Place{ .x = 3, .y = 7 }, r.mini.get("line\nbreak\\x").?);
+    try std.testing.expect(r.icons.get("line\nbreak\\x") == null);
+}

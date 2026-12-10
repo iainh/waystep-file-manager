@@ -18,4 +18,6 @@ test {
     _ = @import("mime.zig");
     _ = @import("icons.zig");
     _ = @import("apps.zig");
+    _ = @import("folder.zig");
+    _ = @import("state.zig");
 }
