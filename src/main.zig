@@ -17,4 +17,5 @@ test {
     _ = display;
     _ = @import("mime.zig");
     _ = @import("icons.zig");
+    _ = @import("apps.zig");
 }
