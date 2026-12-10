@@ -787,7 +787,7 @@ pub const Display = struct {
             const n = c.poll(fds.items.ptr, @intCast(fds.items.len), -1);
             if (n < 0) {
                 c.wl_display_cancel_read(d.display);
-                if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
                 return;
             }
             const items = fds.items;
@@ -875,7 +875,7 @@ pub const Display = struct {
             r.data.appendSlice(gpa, buf[0..@intCast(n)]) catch {};
             return;
         }
-        if (n < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) return;
+        if (n < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) return;
         r.disp.unwatch(fd);
         _ = c.close(fd);
         r.done(r.ctx, r.data.items);
