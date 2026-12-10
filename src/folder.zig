@@ -32,6 +32,11 @@ pub const Entry = struct {
     hidden: bool,
     /// A cut entry shows dimmed until pasted.
     cut: bool = false,
+    /// In the Disks window: the folder the entry opens (owned), its icon,
+    /// and the device to unmount, when it can be (owned).
+    target: ?[:0]u8 = null,
+    icon: ?[]const u8 = null,
+    device: ?[:0]u8 = null,
 
     pub fn isDir(e: *const Entry) bool {
         return e.kind == .dir or e.kind == .link_dir;
@@ -47,6 +52,14 @@ pub const Entry = struct {
 
     fn deinit(e: *Entry) void {
         gpa.free(e.name);
+        if (e.target) |t| gpa.free(t);
+        if (e.device) |d| gpa.free(d);
+    }
+
+    /// The path the entry opens: its own, or its target in the Disks window.
+    pub fn path(e: *const Entry, f: *const Folder, buf: []u8) [:0]const u8 {
+        if (e.target) |t| return t;
+        return f.pathOf(e.name, buf);
     }
 };
 
@@ -62,6 +75,25 @@ pub const Folder = struct {
     /// Why the folder could not be read, if it could not.
     err: ?[]const u8 = null,
     show_hidden: bool = false,
+    /// The Disks window's list rather than a real folder: `path` is then
+    /// "disks:", and `trash` the Trash's files folder.
+    disks: bool = false,
+    trash: [:0]const u8 = "",
+    home: ?[:0]u8 = null,
+
+    pub const disks_path = "disks:";
+
+    /// The Disks window's folder: Home, the file system, the volumes
+    /// mounted under /media, /run/media and /mnt, network shares, and the
+    /// Trash. /proc/self/mounts tells when they change.
+    pub fn openDisks(home: []const u8, trash: [:0]const u8) !*Folder {
+        const f = try gpa.create(Folder);
+        f.* = .{ .path = try gpa.dupeSentinel(u8, disks_path, 0), .disks = true, .trash = trash };
+        f.fd = c.open("/proc/self/mounts", c.O_RDONLY | c.O_CLOEXEC);
+        f.home = try gpa.dupeSentinel(u8, home, 0);
+        f.reload();
+        return f;
+    }
 
     pub fn open(path: []const u8) !*Folder {
         const f = try gpa.create(Folder);
@@ -76,12 +108,14 @@ pub const Folder = struct {
         for (f.entries.items) |*e| e.deinit();
         f.entries.deinit(gpa);
         if (f.fd >= 0) _ = c.close(f.fd);
+        if (f.home) |h| gpa.free(h);
         gpa.free(f.path);
         gpa.destroy(f);
     }
 
     /// Whether the folder itself still exists.
     pub fn exists(f: *const Folder) bool {
+        if (f.disks) return true;
         var st: c.struct_stat = undefined;
         return c.stat(f.path.ptr, &st) == 0 and (st.st_mode & c.S_IFMT) == c.S_IFDIR;
     }
@@ -89,6 +123,12 @@ pub const Folder = struct {
     /// Drains the inotify queue: true when anything changed.
     pub fn changed(f: *Folder) bool {
         if (f.fd < 0) return false;
+        if (f.disks) {
+            // The Trash filling or emptying changes its icon too.
+            const full = !trashEmpty(f.trash);
+            const was = if (f.find("Trash")) |e| std.mem.eql(u8, e.icon orelse "", "user-trash-full") else full;
+            return mountsChanged(f.fd) or full != was;
+        }
         var any = false;
         var buf: [4096]u8 align(@alignOf(c.struct_inotify_event)) = undefined;
         while (true) {
@@ -112,6 +152,14 @@ pub const Folder = struct {
         defer prev.deinit(gpa);
         for (old.items) |*e| prev.put(gpa, e.name, e) catch {};
         f.err = null;
+        if (f.disks) {
+            f.listDisks();
+            for (f.entries.items) |*e| if (prev.get(e.name)) |p| {
+                e.pos = p.pos;
+                e.selected = p.selected;
+            };
+            return;
+        }
         const dh = c.opendir(f.path.ptr) orelse {
             f.err = std.mem.span(c.strerror(std.c._errno().*));
             return;
@@ -131,6 +179,48 @@ pub const Folder = struct {
             }
             f.entries.append(gpa, e) catch e.deinit();
         }
+    }
+
+    fn listDisks(f: *Folder) void {
+        const add = struct {
+            fn add(fo: *Folder, e: ?Entry) void {
+                var en = e orelse return;
+                // Two volumes of one name: the later one shows its path.
+                if (fo.find(en.name) != null) {
+                    const full = gpa.dupeSentinel(u8, en.target.?, 0) catch return en.deinit();
+                    gpa.free(en.name);
+                    en.name = full;
+                }
+                fo.entries.append(gpa, en) catch en.deinit();
+            }
+        }.add;
+        add(f, virtualEntry("Home", f.home orelse "/", "user-home", null));
+        add(f, virtualEntry("File System", "/", "drive-harddisk", null));
+        var mbuf: std.ArrayList(u8) = .empty;
+        defer mbuf.deinit(gpa);
+        const mfd = c.open("/proc/self/mounts", c.O_RDONLY | c.O_CLOEXEC);
+        if (mfd >= 0) {
+            defer _ = c.close(mfd);
+            var chunk: [8192]u8 = undefined;
+            while (true) {
+                const n = c.read(mfd, &chunk, chunk.len);
+                if (n <= 0) break;
+                mbuf.appendSlice(gpa, chunk[0..@intCast(n)]) catch break;
+            }
+        }
+        const data = mbuf.items;
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            var it = std.mem.tokenizeScalar(u8, line, ' ');
+            const dev = it.next() orelse continue;
+            var dbuf: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = unescapeMount(it.next() orelse continue, &dbuf);
+            const fstype = it.next() orelse continue;
+            if (!shownMount(dev, dir, fstype)) continue;
+            const removable = !std.mem.startsWith(u8, dev, "/dev/") or std.mem.indexOf(u8, dir, "media") != null;
+            add(f, virtualEntry(std.fs.path.basename(dir), dir, if (removable) "drive-removable-media" else "drive-harddisk", dev));
+        }
+        add(f, virtualEntry("Trash", f.trash, if (trashEmpty(f.trash)) "user-trash" else "user-trash-full", null));
     }
 
     /// The entry called `name`.
@@ -188,6 +278,78 @@ fn specialType(mode: u32) []const u8 {
         c.S_IFIFO => "inode/fifo",
         c.S_IFSOCK => "inode/socket",
         else => mime_mod.unknown,
+    };
+}
+
+fn trashEmpty(files: [:0]const u8) bool {
+    const dh = c.opendir(files.ptr) orelse return true;
+    defer _ = c.closedir(dh);
+    while (c.readdir(dh)) |de| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
+        if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) return false;
+    }
+    return true;
+}
+
+/// Whether the mount table changed: poll reports it as an error or
+/// priority event, and it is read again from the start to be told again.
+fn mountsChanged(fd: i32) bool {
+    var p = [1]c.struct_pollfd{.{ .fd = fd, .events = c.POLLPRI, .revents = 0 }};
+    if (c.poll(&p, 1, 0) <= 0 or p[0].revents & (c.POLLERR | c.POLLPRI) == 0) return false;
+    var buf: [4096]u8 = undefined;
+    _ = c.lseek(fd, 0, c.SEEK_SET);
+    while (c.read(fd, &buf, buf.len) > 0) {}
+    return true;
+}
+
+/// A mount point as /proc/self/mounts writes it: spaces, tabs, newlines
+/// and backslashes as octal escapes.
+fn unescapeMount(s: []const u8, buf: []u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and n < buf.len) : (n += 1) {
+        if (s[i] == '\\' and i + 3 < s.len) {
+            buf[n] = std.fmt.parseInt(u8, s[i + 1 .. i + 4], 8) catch s[i];
+            i += 4;
+        } else {
+            buf[n] = s[i];
+            i += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+/// Whether a mount is a volume the Disks window shows.
+pub fn shownMount(dev: []const u8, dir: []const u8, fstype: []const u8) bool {
+    const net = [_][]const u8{ "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone" };
+    for (net) |t| if (std.mem.eql(u8, fstype, t)) return true;
+    if (!std.mem.startsWith(u8, dev, "/dev/")) return false;
+    for ([_][]const u8{ "/media/", "/run/media/", "/mnt/" }) |p| if (std.mem.startsWith(u8, dir, p)) return true;
+    return std.mem.eql(u8, dir, "/mnt");
+}
+
+fn virtualEntry(name: []const u8, target: []const u8, icon: []const u8, device: ?[]const u8) ?Entry {
+    var st: c.struct_stat = undefined;
+    var tbuf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const tz = std.fmt.bufPrintSentinel(&tbuf, "{s}", .{target}, 0) catch return null;
+    if (c.stat(tz.ptr, &st) != 0) st = std.mem.zeroes(c.struct_stat);
+    return .{
+        .name = gpa.dupeSentinel(u8, name, 0) catch return null,
+        .kind = .dir,
+        .size = 0,
+        .mtime = st.st_mtim.tv_sec,
+        .ctime = st.st_ctim.tv_sec,
+        .atime = st.st_atim.tv_sec,
+        .mode = st.st_mode,
+        .uid = st.st_uid,
+        .gid = st.st_gid,
+        .dev = st.st_dev,
+        .ino = st.st_ino,
+        .hidden = false,
+        .mime = mime_mod.directory,
+        .target = gpa.dupeSentinel(u8, target, 0) catch return null,
+        .icon = icon,
+        .device = if (device) |d| gpa.dupeSentinel(u8, d, 0) catch null else null,
     };
 }
 
@@ -324,6 +486,22 @@ test "natural order" {
     try std.testing.expect(naturalLess("a007", "a8"));
     try std.testing.expect(naturalLess("abc", "abcd"));
     try std.testing.expectEqual(std.math.Order.eq, naturalOrder("x", "x"));
+}
+
+test "mounts" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/media/me/My Disk", unescapeMount("/media/me/My\\040Disk", &buf));
+    try std.testing.expect(shownMount("/dev/sdb1", "/run/media/me/USB", "vfat"));
+    try std.testing.expect(!shownMount("/dev/nvme0n1p2", "/", "btrfs"));
+    try std.testing.expect(!shownMount("tmpfs", "/mnt/x", "tmpfs"));
+    try std.testing.expect(shownMount("server:/x", "/net/x", "nfs4"));
+}
+
+test "disks" {
+    const f = try Folder.openDisks("/tmp", "/nonexistent/Trash/files");
+    defer f.close();
+    try std.testing.expectEqualStrings("/tmp", f.find("Home").?.target.?);
+    try std.testing.expectEqualStrings("user-trash", f.find("Trash").?.icon.?);
 }
 
 test "sizes" {

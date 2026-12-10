@@ -582,6 +582,7 @@ pub const Display = struct {
     fractional_manager: ?*c.struct_wp_fractional_scale_manager_v1 = null,
     cursor_shape_manager: ?*c.struct_wp_cursor_shape_manager_v1 = null,
     ddm: ?*c.struct_wl_data_device_manager = null,
+    activation: ?*c.struct_xdg_activation_v1 = null,
     data_device: ?*c.struct_wl_data_device = null,
 
     pointer: ?*c.struct_wl_pointer = null,
@@ -816,6 +817,33 @@ pub const Display = struct {
                 .close => p.s.handler.close(p.s.handler.ctx),
             }
         }
+    }
+
+    // ---- activation ----
+
+    /// Asks the compositor to bring `s` forward and give it the keyboard,
+    /// as for a window opened again: an xdg-activation token for the last
+    /// input, then activation with it.
+    pub fn activate(d: *Display, s: *Surface) void {
+        const act = d.activation orelse return;
+        const tok = c.xdg_activation_v1_get_activation_token(act) orelse return;
+        if (d.seat) |seat| c.xdg_activation_token_v1_set_serial(tok, d.input_serial, seat);
+        if (d.keyboard_focus) |f| c.xdg_activation_token_v1_set_surface(tok, f.wl);
+        const ctx = gpa.create(ActivateCtx) catch return;
+        ctx.* = .{ .disp = d, .surface = s };
+        _ = c.xdg_activation_token_v1_add_listener(tok, &token_listener, ctx);
+        c.xdg_activation_token_v1_commit(tok);
+    }
+
+    const ActivateCtx = struct { disp: *Display, surface: *Surface };
+    const token_listener: c.struct_xdg_activation_token_v1_listener = .{ .done = onTokenDone };
+
+    fn onTokenDone(data: ?*anyopaque, tok: ?*c.struct_xdg_activation_token_v1, token: [*c]const u8) callconv(.c) void {
+        const ctx: *ActivateCtx = @ptrCast(@alignCast(data));
+        defer gpa.destroy(ctx);
+        defer c.xdg_activation_token_v1_destroy(tok);
+        if (!ctx.disp.alive(ctx.surface)) return;
+        c.xdg_activation_v1_activate(ctx.disp.activation.?, token, ctx.surface.wl);
     }
 
     // ---- the clipboard ----
@@ -1058,6 +1086,8 @@ pub const Display = struct {
             d.fractional_manager = @ptrCast(bind(reg, name, &c.wp_fractional_scale_manager_v1_interface, 1));
         } else if (eql(u8, iface, "wp_cursor_shape_manager_v1")) {
             d.cursor_shape_manager = @ptrCast(bind(reg, name, &c.wp_cursor_shape_manager_v1_interface, 1));
+        } else if (eql(u8, iface, "xdg_activation_v1")) {
+            d.activation = @ptrCast(bind(reg, name, &c.xdg_activation_v1_interface, 1));
         } else if (eql(u8, iface, "wl_data_device_manager")) {
             d.ddm = @ptrCast(bind(reg, name, &c.wl_data_device_manager_interface, @min(version, 3)));
         }
