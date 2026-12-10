@@ -146,7 +146,7 @@ fn scaledImage(img: *raster.Image, w: i32, h: i32) ?*raster.Image {
         e.used = true;
         return e.img;
     };
-    const scaled = raster.smoothScaleImage(img, @intCast(w), @intCast(h), .mitchell) catch return null;
+    const scaled = @import("icons.zig").scale(img, @intCast(w), @intCast(h)) orelse return null;
     scaled_cache.append(gpa, .{ .src = img.retain(), .w = w, .h = h, .img = scaled, .used = true }) catch {
         img.release();
         scaled.release();
@@ -173,7 +173,7 @@ fn sweepScaled() void {
 
 /// A file descriptor polled with the connection: `ready(ctx)` runs when it
 /// is readable (or closed).
-pub const Watch = struct { fd: i32, ctx: *anyopaque, ready: *const fn (ctx: *anyopaque, fd: i32) void, dead: bool = false };
+pub const Watch = struct { fd: i32, ctx: *anyopaque, ready: *const fn (ctx: *anyopaque, fd: i32) void, events: i16 = c.POLLIN, dead: bool = false };
 
 /// A data offer: the clipboard's contents or a drag's, with its types.
 const Offer = struct {
@@ -206,9 +206,8 @@ const Receive = struct {
 
 /// What the file manager offers on the clipboard or in a drag: the bytes
 /// of each type.
-pub const Payload = struct {
-    items: []const struct { mime: [:0]const u8, data: []const u8 },
-};
+pub const PayloadItem = struct { mime: [:0]const u8, data: []const u8 };
+pub const Payload = struct { items: []const PayloadItem };
 
 const Source = struct {
     proxy: *c.struct_wl_data_source,
@@ -737,6 +736,12 @@ pub const Display = struct {
         d.pending.append(gpa, .{ .s = s, .what = what }) catch {};
     }
 
+    /// Runs `s`'s close handler once the event being handled is done, so
+    /// a button in a window may close it.
+    pub fn closeLater(d: *Display, s: *Surface) void {
+        d.later(s, .close);
+    }
+
     fn surfaceOf(d: *Display, wl: ?*c.struct_wl_surface) ?*Surface {
         const w = wl orelse return null;
         for (d.surfaces.items) |s| if (s.wl == w) return s;
@@ -753,6 +758,11 @@ pub const Display = struct {
     /// Polls `fd` with the connection until `unwatch`.
     pub fn watch(d: *Display, fd: i32, ctx: *anyopaque, ready: *const fn (ctx: *anyopaque, fd: i32) void) void {
         d.watches.append(gpa, .{ .fd = fd, .ctx = ctx, .ready = ready }) catch {};
+    }
+
+    /// Polls `fd` for `events`, such as POLLPRI for the mount table.
+    pub fn watchEvents(d: *Display, fd: i32, events: i16, ctx: *anyopaque, ready: *const fn (ctx: *anyopaque, fd: i32) void) void {
+        d.watches.append(gpa, .{ .fd = fd, .ctx = ctx, .ready = ready, .events = events }) catch {};
     }
 
     pub fn unwatch(d: *Display, fd: i32) void {
@@ -784,7 +794,7 @@ pub const Display = struct {
             fds.append(gpa, .{ .fd = c.wl_display_get_fd(d.display), .events = c.POLLIN, .revents = 0 }) catch {};
             fds.append(gpa, .{ .fd = d.repeat_fd, .events = c.POLLIN, .revents = 0 }) catch {};
             const n_watches = d.watches.items.len;
-            for (d.watches.items) |w| fds.append(gpa, .{ .fd = w.fd, .events = c.POLLIN, .revents = 0 }) catch {};
+            for (d.watches.items) |w| fds.append(gpa, .{ .fd = w.fd, .events = w.events, .revents = 0 }) catch {};
             const n = c.poll(fds.items.ptr, @intCast(fds.items.len), -1);
             if (n < 0) {
                 c.wl_display_cancel_read(d.display);
@@ -953,7 +963,11 @@ pub const Display = struct {
             const bl: u32 = px[i * ch + 2] * a / 255;
             std.mem.writeInt(u32, b.data[i * 4 ..][0..4], (a << 24) | (r << 16) | (g << 8) | bl, .little);
         }
-        c.wl_surface_attach(surf, b.wl, -hx, -hy);
+        // Since version 5 the hot spot is set apart from attaching.
+        if (c.wl_proxy_get_version(@ptrCast(surf)) >= 5) {
+            c.wl_surface_attach(surf, b.wl, 0, 0);
+            c.wl_surface_offset(surf, -hx, -hy);
+        } else c.wl_surface_attach(surf, b.wl, -hx, -hy);
         c.wl_surface_damage_buffer(surf, 0, 0, w, h);
         c.wl_surface_commit(surf);
         b.busy = true;

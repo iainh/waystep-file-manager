@@ -236,12 +236,68 @@ pub fn loadFile(path: []const u8, px: u32) ?*raster.Image {
     return fit(src, px);
 }
 
+/// `src` scaled to w x h. raster's scaler drops the alpha channel, so
+/// images with one are scaled here: averaged over the source pixels each
+/// covers when shrinking, interpolated when growing, with premultiplied
+/// alpha so transparent pixels' colours do not bleed into the edges.
+pub fn scale(src: *raster.Image, w: u32, h: u32) ?*raster.Image {
+    if (src.channels() != 4) return raster.smoothScaleImage(src, w, h, .mitchell) catch null;
+    const out = raster.Image.create(gpa, w, h, true) catch return null;
+    const sw = src.width;
+    const sh = src.height;
+    const sp = src.pixels();
+    const dp = out.pixels();
+    for (0..h) |y| for (0..w) |x| {
+        var acc = [4]f32{ 0, 0, 0, 0 };
+        var weight: f32 = 0;
+        if (w <= sw and h <= sh) {
+            const x0 = x * sw / w;
+            const x1 = @max(x0 + 1, (x + 1) * sw / w);
+            const y0 = y * sh / h;
+            const y1 = @max(y0 + 1, (y + 1) * sh / h);
+            for (y0..y1) |sy| for (x0..x1) |sx| {
+                addPixel(&acc, sp, (sy * sw + sx) * 4, 1);
+                weight += 1;
+            };
+        } else {
+            // Bilinear, on pixel centres.
+            const fx = std.math.clamp((@as(f32, @floatFromInt(x)) + 0.5) * @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(w)) - 0.5, 0, @as(f32, @floatFromInt(sw - 1)));
+            const fy = std.math.clamp((@as(f32, @floatFromInt(y)) + 0.5) * @as(f32, @floatFromInt(sh)) / @as(f32, @floatFromInt(h)) - 0.5, 0, @as(f32, @floatFromInt(sh - 1)));
+            const ix: usize = @intFromFloat(fx);
+            const iy: usize = @intFromFloat(fy);
+            const tx = fx - @as(f32, @floatFromInt(ix));
+            const ty = fy - @as(f32, @floatFromInt(iy));
+            const ix1 = @min(ix + 1, sw - 1);
+            const iy1 = @min(iy + 1, sh - 1);
+            addPixel(&acc, sp, (iy * sw + ix) * 4, (1 - tx) * (1 - ty));
+            addPixel(&acc, sp, (iy * sw + ix1) * 4, tx * (1 - ty));
+            addPixel(&acc, sp, (iy1 * sw + ix) * 4, (1 - tx) * ty);
+            addPixel(&acc, sp, (iy1 * sw + ix1) * 4, tx * ty);
+            weight = 1;
+        }
+        const d = (y * w + x) * 4;
+        const a = acc[3] / weight;
+        // acc[k] sums colour times alpha in 0 to 1; acc[3] alpha in 0 to 255.
+        for (0..3) |k| dp[d + k] = if (acc[3] > 0) @intFromFloat(@round(std.math.clamp(acc[k] * 255 / acc[3] * 255, 0, 255))) else 0;
+        dp[d + 3] = @intFromFloat(@round(std.math.clamp(a, 0, 255)));
+    };
+    return out;
+}
+
+/// Adds a pixel to `acc` with its colour premultiplied by its alpha (0
+/// to 1) and its alpha in 0 to 255.
+fn addPixel(acc: *[4]f32, px: []const u8, o: usize, k: f32) void {
+    const a = @as(f32, @floatFromInt(px[o + 3])) / 255;
+    for (0..3) |i| acc[i] += @as(f32, @floatFromInt(px[o + i])) / 255 * a * k;
+    acc[3] += @as(f32, @floatFromInt(px[o + 3])) * k;
+}
+
 /// `src` scaled to fit `px` square, centred on transparency.
 pub fn fit(src: *raster.Image, px: u32) ?*raster.Image {
     const k = @min(@as(f32, @floatFromInt(px)) / @as(f32, @floatFromInt(src.width)), @as(f32, @floatFromInt(px)) / @as(f32, @floatFromInt(src.height)));
     const w: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(src.width)) * k))));
     const h: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(src.height)) * k))));
-    const scaled = if (w == src.width and h == src.height) src.retain() else raster.smoothScaleImage(src, w, h, .mitchell) catch return null;
+    const scaled = if (w == src.width and h == src.height) src.retain() else scale(src, w, h) orelse return null;
     defer scaled.release();
     const out = raster.Image.create(gpa, px, px, true) catch return null;
     const ox = (px - w) / 2;
@@ -370,4 +426,32 @@ test "size distance" {
 test "ini values" {
     try std.testing.expectEqualStrings("breeze", iniValue("[Settings]\ngtk-theme-name=x\ngtk-icon-theme-name = breeze\n", "Settings", "gtk-icon-theme-name").?);
     try std.testing.expect(iniValue("[Other]\nTheme=x\n", "Icons", "Theme") == null);
+}
+
+test "scaling keeps transparency" {
+    // 4x4: a red opaque top-left 2x2, the rest transparent black.
+    const src = try raster.Image.create(gpa, 4, 4, true);
+    defer src.release();
+    const p = src.pixels();
+    @memset(p, 0);
+    for ([_]usize{ 0, 1, 4, 5 }) |i| @memcpy(p[i * 4 ..][0..4], &[4]u8{ 255, 0, 0, 255 });
+    const half = scale(src, 2, 2).?;
+    defer half.release();
+    const h = half.pixels();
+    // The red quarter stays opaque red, the rest transparent.
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, h[0..4]);
+    try std.testing.expectEqual(@as(u8, 0), h[4 + 3]);
+    try std.testing.expectEqual(@as(u8, 0), h[12 + 3]);
+    // Shrunk to one pixel: a quarter covered, its colour still pure red
+    // (not darkened by the transparent black around it).
+    const one = scale(src, 1, 1).?;
+    defer one.release();
+    const o = one.pixels();
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, o[0..3]);
+    try std.testing.expect(o[3] >= 63 and o[3] <= 64);
+    // Grown, the far corner stays transparent.
+    const big = scale(src, 8, 8).?;
+    defer big.release();
+    try std.testing.expectEqual(@as(u8, 0), big.pixels()[(8 * 8 - 1) * 4 + 3]);
+    try std.testing.expectEqual(@as(u8, 255), big.pixels()[3]);
 }
