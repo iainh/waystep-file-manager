@@ -114,10 +114,16 @@ pub const App = struct {
     shades: std.AutoHashMapUnmanaged(usize, *raster.Image) = .empty,
     /// The listening socket of the single instance, if any.
     listen_fd: i32 = -1,
+    /// GTK's settings, watched to follow a change to the desktop's font.
+    gtk: toolkit.gtk_settings.Watcher = .{},
 
     pub fn create(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) !*App {
         const disp = try display.Display.connect();
-        const style = try Style.init(io, env, home);
+        // Windows are laid out for WINGs' 12 pixels and enlarged for a
+        // larger font, the font making up the rest.
+        const fonts = Style.desktopFont(io, env, home);
+        disp.setZoom(fonts.zoom());
+        const style = try Style.init(io, env, home, fonts.atZoom(disp.zoom));
         const app = try gpa.create(App);
         const trash = ops.Trash.init(env, home);
         var tb: [std.fs.max_path_bytes]u8 = undefined;
@@ -146,7 +152,23 @@ pub const App = struct {
         app.loadUserDirs();
         disp.watch(app.wake_fd, app, onWake);
         disp.watch(app.tick_fd, app, onTick);
+        app.gtk = .init(gpa, io, env, home);
+        if (app.gtk.fd >= 0) disp.watch(app.gtk.fd, app, onGtkSettings);
         return app;
+    }
+
+    /// GTK's settings changed: when the font did, every window and panel
+    /// is drawn and laid out in the new one at once, as GTK programs do.
+    fn onGtkSettings(ctx: *anyopaque, _: i32) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        if (!app.gtk.changed(gpa, app.io, app.env, app.home)) return;
+        const fonts = Style.desktopFont(app.io, app.env, app.home);
+        app.disp.setZoom(fonts.zoom());
+        app.style.reloadFonts(fonts.atZoom(app.disp.zoom)) catch return;
+        const st = app.style;
+        for (app.windows.items) |w| w.cancelRename();
+        for (app.panels.items) |p| p.ui = .{ .scr = st.scr, .title_font = st.big_font, .small_font = st.small_font };
+        app.disp.redrawAll();
     }
 
     /// Saves every window's state before the program ends.

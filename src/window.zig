@@ -1172,7 +1172,7 @@ pub const FolderWindow = struct {
         w.surface.redraw();
     }
 
-    fn cancelRename(w: *FolderWindow) void {
+    pub fn cancelRename(w: *FolderWindow) void {
         if (w.rename) |*r| {
             gpa.free(r.name);
             r.field.deinit();

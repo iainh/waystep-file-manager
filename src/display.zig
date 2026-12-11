@@ -298,8 +298,12 @@ pub const Surface = struct {
     viewport: ?*c.struct_wp_viewport = null,
     fractional: ?*c.struct_wp_fractional_scale_v1 = null,
 
+    /// The size laid out, before the zoom.
     width: i32,
     height: i32,
+    /// The smallest size, laid out, the window may be resized to.
+    min_w: i32 = 0,
+    min_h: i32 = 0,
     scale120: u32 = 120,
     configured: bool = false,
     dirty: bool = true,
@@ -316,10 +320,29 @@ pub const Surface = struct {
         busy: bool = false,
     };
 
+    /// The scale the layout is drawn at: the output's, times the zoom.
     pub fn scale(s: *const Surface) f32 {
         // Without a viewport only whole scales can be shown.
         if (s.viewport == null) return @floatFromInt(@max(1, (s.scale120 + 119) / 120));
-        return @as(f32, @floatFromInt(s.scale120)) / 120;
+        return @as(f32, @floatFromInt(s.scale120)) / 120 * s.zoom();
+    }
+
+    /// How much the layout is enlarged on screen: the display's zoom for
+    /// windows; menus, drawn in WayStep's menu fonts as WayStep's own
+    /// are, are not zoomed.
+    pub fn zoom(s: *const Surface) f32 {
+        if (s.viewport == null or s.popup != null) return 1;
+        return s.disp.zoom;
+    }
+
+    /// A length laid out, on screen.
+    fn onScreen(s: *const Surface, v: i32) i32 {
+        return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * s.zoom()));
+    }
+
+    /// A length on screen, laid out.
+    fn laidOut(s: *const Surface, v: i32) i32 {
+        return @intFromFloat(@round(@as(f32, @floatFromInt(v)) / s.zoom()));
     }
 
     pub fn redraw(s: *Surface) void {
@@ -343,7 +366,9 @@ pub const Surface = struct {
     }
 
     pub fn setMinSize(s: *Surface, w: i32, h: i32) void {
-        if (s.toplevel) |t| c.xdg_toplevel_set_min_size(t, w, h);
+        s.min_w = w;
+        s.min_h = h;
+        if (s.toplevel) |t| c.xdg_toplevel_set_min_size(t, s.onScreen(w), s.onScreen(h));
     }
 
     /// Sets the pointer's look while it is over this surface.
@@ -427,7 +452,7 @@ pub const Surface = struct {
         }
         c.wl_surface_attach(s.wl, buf.wl, 0, 0);
         if (s.viewport) |v| {
-            c.wp_viewport_set_destination(v, @intCast(lw), @intCast(lh));
+            c.wp_viewport_set_destination(v, s.onScreen(@intCast(lw)), s.onScreen(@intCast(lh)));
         } else {
             c.wl_surface_set_buffer_scale(s.wl, @intFromFloat(sc));
         }
@@ -482,11 +507,14 @@ pub const Surface = struct {
 
     fn onToplevelConfigure(data: ?*anyopaque, _: ?*c.struct_xdg_toplevel, w: i32, h: i32, _: ?*c.struct_wl_array) callconv(.c) void {
         const s: *Surface = @ptrCast(@alignCast(data));
-        if (w <= 0 or h <= 0 or (w == s.width and h == s.height)) return;
-        s.width = w;
-        s.height = h;
+        if (w <= 0 or h <= 0) return;
+        const lw = s.laidOut(w);
+        const lh = s.laidOut(h);
+        if (lw == s.width and lh == s.height) return;
+        s.width = lw;
+        s.height = lh;
         s.dirty = true;
-        if (s.handler.resized) |f| f(s.handler.ctx, w, h);
+        if (s.handler.resized) |f| f(s.handler.ctx, lw, lh);
     }
 
     fn onClose(data: ?*anyopaque, _: ?*c.struct_xdg_toplevel) callconv(.c) void {
@@ -592,6 +620,9 @@ pub const Display = struct {
     keymap: ?*c.struct_xkb_keymap = null,
     xkb_state: ?*c.struct_xkb_state = null,
     mods: Mods = .{},
+    /// How much windows' layouts are enlarged on screen, for a font larger
+    /// than they were laid out for (see `setZoom`).
+    zoom: f32 = 1,
     pointer_x: i32 = 0,
     pointer_y: i32 = 0,
     scroll_acc: f64 = 0,
@@ -696,7 +727,9 @@ pub const Display = struct {
         const pos = c.xdg_wm_base_create_positioner(d.wm_base.?) orelse return error.NoPositioner;
         defer c.xdg_positioner_destroy(pos);
         c.xdg_positioner_set_size(pos, width, height);
-        const a = place.anchor;
+        // The anchor is in the parent's layout, which may be zoomed.
+        var a = place.anchor;
+        for (&a) |*v| v.* = parent.onScreen(v.*);
         c.xdg_positioner_set_anchor_rect(pos, a[0], a[1], @max(a[2], 1), @max(a[3], 1));
         if (place.beside) {
             c.xdg_positioner_set_anchor(pos, c.XDG_POSITIONER_ANCHOR_TOP_RIGHT);
@@ -733,6 +766,27 @@ pub const Display = struct {
         };
         try d.surfaces.append(gpa, s);
         return s;
+    }
+
+    /// Enlarges every window's layout by `z` on screen, as a larger font
+    /// needs; the windows grow to keep their layouts. Menus open close,
+    /// as they were placed for the old zoom.
+    pub fn setZoom(d: *Display, z: f32) void {
+        if (d.viewporter == null or z == d.zoom) return;
+        d.zoom = z;
+        for (d.surfaces.items) |s| {
+            if (s.popup != null) {
+                d.later(s, .close);
+                continue;
+            }
+            if (s.min_w > 0 or s.min_h > 0) s.setMinSize(s.min_w, s.min_h);
+            s.dirty = true;
+        }
+    }
+
+    /// Redraws every surface, as for a new font.
+    pub fn redrawAll(d: *Display) void {
+        for (d.surfaces.items) |s| s.dirty = true;
     }
 
     fn later(d: *Display, s: *Surface, what: @TypeOf(d.pending.items[0].what)) void {
@@ -1163,8 +1217,10 @@ pub const Display = struct {
         .axis_relative_direction = null,
     };
 
-    fn fixed(v: c.wl_fixed_t) i32 {
-        return @intFromFloat(@floor(c.wl_fixed_to_double(v)));
+    /// A coordinate on surface `s`, in its layout before the zoom.
+    fn fixed(s: ?*const Surface, v: c.wl_fixed_t) i32 {
+        const z: f64 = if (s) |x| x.zoom() else 1;
+        return @intFromFloat(@floor(c.wl_fixed_to_double(v) / z));
     }
 
     fn onPointerEnter(data: ?*anyopaque, _: ?*c.struct_wl_pointer, serial: u32, wls: ?*c.struct_wl_surface, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
@@ -1172,8 +1228,8 @@ pub const Display = struct {
         d.enter_serial = serial;
         d.cursor_shape = 0;
         d.pointer_focus = d.surfaceOf(wls);
-        d.pointer_x = fixed(x);
-        d.pointer_y = fixed(y);
+        d.pointer_x = fixed(d.pointer_focus, x);
+        d.pointer_y = fixed(d.pointer_focus, y);
         const s = d.pointer_focus orelse return;
         s.setCursor(c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         if (d.manual_drag) return d.dndTo(s, .{ .enter = .{ .x = d.pointer_x, .y = d.pointer_y } });
@@ -1194,8 +1250,8 @@ pub const Display = struct {
 
     fn onPointerMotion(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
         const d: *Display = @ptrCast(@alignCast(data));
-        d.pointer_x = fixed(x);
-        d.pointer_y = fixed(y);
+        d.pointer_x = fixed(d.pointer_focus, x);
+        d.pointer_y = fixed(d.pointer_focus, y);
         if (d.manual_drag) {
             if (d.pointer_focus) |s| d.dndTo(s, .{ .motion = .{ .x = d.pointer_x, .y = d.pointer_y } });
             return;
@@ -1402,8 +1458,8 @@ pub const Display = struct {
         d.dnd_offer = d.claim(proxy);
         d.dnd_serial = serial;
         d.dnd_focus = d.surfaceOf(wls);
-        d.dnd_x = fixed(x);
-        d.dnd_y = fixed(y);
+        d.dnd_x = fixed(d.dnd_focus, x);
+        d.dnd_y = fixed(d.dnd_focus, y);
         const s = d.dnd_focus orelse return;
         if (d.dnd_offer) |o| if (!o.has("text/uri-list")) {
             c.wl_data_offer_accept(o.proxy, serial, null);
@@ -1422,8 +1478,8 @@ pub const Display = struct {
 
     fn onDndMotion(data: ?*anyopaque, _: ?*c.struct_wl_data_device, _: u32, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
         const d: *Display = @ptrCast(@alignCast(data));
-        d.dnd_x = fixed(x);
-        d.dnd_y = fixed(y);
+        d.dnd_x = fixed(d.dnd_focus, x);
+        d.dnd_y = fixed(d.dnd_focus, y);
         const s = d.dnd_focus orelse return;
         const o = d.dnd_offer orelse return;
         if (!o.has("text/uri-list")) return;

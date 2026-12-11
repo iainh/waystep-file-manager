@@ -1,5 +1,5 @@
-//! The look the file manager shares with WayStep: the WINGs system fonts
-//! from WMGLOBAL, and the menus' textures, colours and fonts from the
+//! The look the file manager shares with WayStep: the desktop's font from
+//! GTK's settings (else the WINGs system fonts from WMGLOBAL), and the menus' textures, colours and fonts from the
 //! WindowMaker domain, read as WayStep reads them (the user's file over
 //! the installed global one), so its menus look like WayStep's own.
 
@@ -33,16 +33,26 @@ pub const Style = struct {
     /// Rendered menu textures by size, so menus do not render gradients
     /// on every repaint.
     textures: std.ArrayList(struct { w: u32, h: u32, title: bool, img: *raster.Image }) = .empty,
+    /// Fonts replaced by a change to the desktop's font, kept for the
+    /// panels and fields still drawing with them.
+    retired: std.ArrayList(*font.WMFont) = .empty,
 
-    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) !*Style {
+    /// The desktop's font as it is now.
+    pub fn desktopFont(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) wings.FontConfig {
+        return fontConfig(io, env, home, confDir(env));
+    }
+
+    /// `cfg` is the font to lay out in: the desktop's at the display's
+    /// zoom (`wings.FontConfig.atZoom`).
+    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, cfg: wings.FontConfig) !*Style {
         toolkit.proplist.setCaseSensitive(false);
         const s = try gpa.create(Style);
+        s.* = undefined;
+        s.retired = .empty;
         s.lib = try gpa.create(font.Library);
         s.lib.* = try font.Library.init(gpa, .{});
         const conf = confDir(env);
-        s.scr = try wings.Screen.init(s.lib, fontConfig(io, env, home, conf));
-        s.small_font = s.scr.systemFontOfSize(@max(9, s.scr.config.default_font_size - 2)) catch s.scr.normal_font.retain();
-        s.big_font = s.scr.boldSystemFontOfSize(s.scr.config.default_font_size + 4) catch s.scr.bold_font.retain();
+        try s.makeFonts(cfg);
         const look = loadTheme(io, env, home, conf) catch Look{ .theme = try Theme.initDefaults(gpa), .menu_style = .flat };
         s.theme = look.theme;
         s.menu_one_texture = look.menu_style != .normal;
@@ -51,6 +61,25 @@ pub const Style = struct {
         s.textures = .empty;
         s.highlight = null;
         return s;
+    }
+
+    /// The system fonts, and small and big ones beside them.
+    fn makeFonts(s: *Style, cfg: wings.FontConfig) !void {
+        s.scr = try wings.Screen.init(s.lib, cfg);
+        s.small_font = s.scr.systemFontOfSize(@max(9, cfg.default_font_size - 2)) catch s.scr.normal_font.retain();
+        s.big_font = s.scr.boldSystemFontOfSize(cfg.default_font_size + 4) catch s.scr.bold_font.retain();
+    }
+
+    /// Changes to `cfg`'s fonts; the old ones stay valid.
+    pub fn reloadFonts(s: *Style, cfg: wings.FontConfig) !void {
+        try s.retired.ensureUnusedCapacity(gpa, 4);
+        const old = .{ s.scr.normal_font, s.scr.bold_font, s.small_font, s.big_font };
+        const old_scr = s.scr;
+        s.makeFonts(cfg) catch |e| {
+            s.scr = old_scr;
+            return e;
+        };
+        inline for (old) |f| s.retired.appendAssumeCapacity(f);
     }
 
     pub fn normal(s: *const Style) *font.WMFont {
@@ -123,8 +152,11 @@ fn readKey(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, co
     return null;
 }
 
-/// WINGs' SystemFont, BoldSystemFont and DefaultFontSize from WMGLOBAL.
+/// The desktop's font from GTK's settings, as GTK and Qt programs draw
+/// with; else WINGs' SystemFont, BoldSystemFont and DefaultFontSize from
+/// WMGLOBAL.
 fn fontConfig(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) wings.FontConfig {
+    if (toolkit.gtk_settings.fontConfig(gpa, io, env, home)) |g| return g;
     var cfg: wings.FontConfig = .{};
     if (readKey(io, env, home, conf, "WMGLOBAL", "SystemFont")) |v| {
         defer v.release();
