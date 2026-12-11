@@ -31,6 +31,7 @@ const menu = @import("menu.zig");
 const mime_mod = @import("mime.zig");
 const panels = @import("panels.zig");
 const grid_mod = @import("grid.zig");
+const wrap = @import("wrap.zig");
 
 const gpa = std.heap.c_allocator;
 const Rect = wings.Rect;
@@ -45,6 +46,8 @@ const double_click_ms = 400;
 const rename_delay_ms = 600;
 const reload_delay_ms = 120;
 const typeahead_ms = 1000;
+/// The lines a large icon's name may take, as in Plasma's folder view.
+const label_lines = 2;
 
 /// How a view lays out an item.
 const Metrics = struct {
@@ -364,7 +367,7 @@ pub const FolderWindow = struct {
     fn metrics(w: *const FolderWindow) Metrics {
         const fh: i32 = @intCast(w.app.style.normal().height);
         return switch (w.state.view) {
-            .icons => .{ .cell_w = 100, .cell_h = 48 + 8 + fh + 8, .icon = 48 },
+            .icons => .{ .cell_w = 100, .cell_h = 48 + 8 + fh * label_lines + 8, .icon = 48 },
             .mini => .{ .cell_w = 190, .cell_h = @max(22, fh + 6), .icon = 16 },
             .list => .{ .cell_w = 0, .cell_h = @max(20, fh + 5), .icon = 16 },
         };
@@ -579,6 +582,19 @@ pub const FolderWindow = struct {
     /// Where a slot's icon and name are, in content coordinates.
     const ItemRects = struct { icon: Rect, label: Rect, row: Rect };
 
+    const Measure = struct {
+        f: *font.WMFont,
+        pub fn width(m: Measure, s: []const u8) i32 {
+            return wings.textWidth(m.f, s);
+        }
+    };
+
+    /// A large icon's name, wrapped as Dolphin wraps it onto the lines its
+    /// cell has room for; a selected icon shows the whole name.
+    fn nameLines(w: *const FolderWindow, name: []const u8, selected: bool) wrap.Label {
+        return wrap.wrap(Measure{ .f = w.app.style.normal() }, name, w.metrics().cell_w - 6, if (selected) wrap.max_lines else label_lines);
+    }
+
     fn itemRects(w: *const FolderWindow, s: Slot, selected: bool) ItemRects {
         const m = w.metrics();
         const fnt = w.app.style.normal();
@@ -588,8 +604,10 @@ pub const FolderWindow = struct {
         switch (w.state.view) {
             .icons => {
                 const icon: Rect = .{ .x = s.x + @divTrunc(m.cell_w - m.icon, 2), .y = s.y + 4, .w = m.icon, .h = m.icon };
-                const lw = @min(tw, if (selected) m.cell_w * 3 else m.cell_w - 6);
-                const label: Rect = .{ .x = s.x + @divTrunc(m.cell_w - lw, 2) - 2, .y = s.y + 4 + m.icon + 3, .w = lw + 4, .h = fh + 2 };
+                const lab = w.nameLines(name, selected);
+                const lw = lab.width(Measure{ .f = fnt });
+                const lh = @as(i32, @intCast(lab.n)) * fh;
+                const label: Rect = .{ .x = s.x + @divTrunc(m.cell_w - lw, 2) - 2, .y = s.y + 4 + m.icon + 3, .w = lw + 4, .h = lh + 2 };
                 return .{ .icon = icon, .label = label, .row = .{ .x = s.x, .y = s.y, .w = m.cell_w, .h = m.cell_h } };
             },
             .mini => {
@@ -609,20 +627,24 @@ pub const FolderWindow = struct {
 
     const Hit = struct { slot: usize, on_label: bool };
 
-    /// The item at content point (x, y): the topmost, as drawn last.
+    /// The item at content point (x, y): the topmost, as drawn last, the
+    /// selected ones above the rest.
     fn hitAt(w: *const FolderWindow, x: i32, y: i32) ?Hit {
-        var i = w.slots.items.len;
-        while (i > 0) {
-            i -= 1;
-            const s = w.slots.items[i];
-            const e = &w.folder.entries.items[s.entry];
-            const r = w.itemRects(s, e.selected);
-            if (w.state.view == .list) {
-                if (r.row.contains(x, y)) return .{ .slot = i, .on_label = r.label.contains(x, y) };
-                continue;
+        for ([_]bool{ true, false }) |selected_pass| {
+            var i = w.slots.items.len;
+            while (i > 0) {
+                i -= 1;
+                const s = w.slots.items[i];
+                const e = &w.folder.entries.items[s.entry];
+                if (e.selected != selected_pass) continue;
+                const r = w.itemRects(s, e.selected);
+                if (w.state.view == .list) {
+                    if (r.row.contains(x, y)) return .{ .slot = i, .on_label = r.label.contains(x, y) };
+                    continue;
+                }
+                if (r.label.contains(x, y)) return .{ .slot = i, .on_label = true };
+                if (r.icon.contains(x, y)) return .{ .slot = i, .on_label = false };
             }
-            if (r.label.contains(x, y)) return .{ .slot = i, .on_label = true };
-            if (r.icon.contains(x, y)) return .{ .slot = i, .on_label = false };
         }
         return null;
     }
@@ -721,13 +743,17 @@ pub const FolderWindow = struct {
         const m = w.metrics();
         const px: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(m.icon)) * frame.scale));
         const cols = w.columns(vp.w);
-        for (w.slots.items) |s| {
+        // Selected icons last, so their whole names lie over their neighbours.
+        for ([_]bool{ false, true }) |selected_pass| for (w.slots.items) |s| {
             const e = &w.folder.entries.items[s.entry];
-            const r = w.itemRects(s, e.selected);
+            if (e.selected != selected_pass) continue;
+            // A name being renamed shows in its field, on one line.
+            const renaming = if (w.rename) |rn| std.mem.eql(u8, rn.name, e.name) else false;
+            const r = w.itemRects(s, e.selected and !renaming);
             // Skip what is out of sight (a selected name may be wider).
             const reach = if (w.state.view == .list) 0 else m.cell_w;
             if (s.x + ox + r.row.w + reach < vp.x or s.x + ox - reach > vp.x + vp.w) continue;
-            if (r.row.y + oy + r.row.h < vp.y or r.row.y + oy > vp.y + vp.h) continue;
+            if (@max(r.row.y + r.row.h, r.label.y + r.label.h) + oy < vp.y or r.row.y + oy > vp.y + vp.h) continue;
             const is_target = w.drop_target == s.entry;
             const lit = e.selected or is_target;
             const lr: Rect = .{ .x = r.label.x + ox, .y = r.label.y + oy, .w = r.label.w, .h = r.label.h };
@@ -750,12 +776,19 @@ pub const FolderWindow = struct {
             }
             w.paintImage(frame, cv, e, px, m.icon, ir, is_target);
             // The name.
-            const renaming = if (w.rename) |rn| std.mem.eql(u8, rn.name, e.name) else false;
             if (!renaming) {
                 var nb: [256]u8 = undefined;
                 const shown = menu.fit(fnt, e.name, lr.w - 4, &nb);
                 const col = if (is_target) wings.white else if (e.cut) wings.dark_gray else wings.black;
-                wings.drawString(cv, fnt, col, lr.x + 2, lr.y + 1, shown);
+                if (w.state.view == .icons) {
+                    // Each line centred under the icon.
+                    const lab = w.nameLines(e.name, e.selected);
+                    for (0..lab.n) |i| {
+                        const t = lab.line(i);
+                        const tx = lr.x + 2 + @divTrunc(lr.w - 4 - wings.textWidth(fnt, t), 2);
+                        wings.drawString(cv, fnt, col, tx, lr.y + 1 + @as(i32, @intCast(i)) * fh, t);
+                    }
+                } else wings.drawString(cv, fnt, col, lr.x + 2, lr.y + 1, shown);
                 if (e.isLink() and w.state.view == .list) {
                     // Links' names are underlined, as BeOS shows them.
                     const tw = wings.textWidth(fnt, shown);
@@ -763,7 +796,7 @@ pub const FolderWindow = struct {
                 }
             }
             if (w.state.view == .list) w.paintColumns(cv, e, cols, r.row.y + oy, m.cell_h, ox, is_target);
-        }
+        };
         // Icons being moved within the window, faded where they would go.
         if (w.ghost) |gp| if (app.drag) |d| if (d.origin == w) {
             const cp = w.toContent(g, gp[0], gp[1]);

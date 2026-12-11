@@ -8,8 +8,9 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
 - **One window per folder.** Opening a folder that is already open brings
   its window forward, even from another launch. Each window remembers its
   size, view, sort order, hidden-file setting and where its icons were put.
-- **Three views:** large icons (with thumbnails of pictures), mini icons
-  and a list with sortable columns.
+- **Three views:** large icons (with thumbnails of pictures, and names
+  wrapped onto two lines, or all of a selected one's), mini icons and a
+  list with sortable columns.
 - **Icons stay where they are put.** Moving an icon fixes every icon's
   place; with Keep Aligned (on by default) a dropped icon snaps to the
   nearest grid cell, or the next free one when that is taken. Clean Up
