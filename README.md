@@ -17,7 +17,7 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   lays them out again in the sort order.
 - **Spring-loaded folders:** a drag that rests on a folder opens its
   window, so the drag can go on into it; windows opened this way close
-  again when the drag ends.
+  again when the drag goes back out of them or ends.
 - **Tracker's navigation menus:** the path button and the Contents and Go
   entries cascade through folders without opening windows.
 - **NeXT-style windows:** the items reach the window's edges, with the

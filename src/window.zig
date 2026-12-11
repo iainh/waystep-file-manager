@@ -1652,6 +1652,7 @@ pub const FolderWindow = struct {
                     .motion => |e| .{ e.x, e.y },
                     else => unreachable,
                 };
+                if (ev == .enter) w.app.dragEntered(w);
                 const t = w.dropAt(p[0], p[1]);
                 w.drop_target = t.entry;
                 w.drop_here = t.here;

@@ -105,7 +105,8 @@ pub const App = struct {
     tick_fd: i32,
     ticking: bool = false,
     drag: ?Drag = null,
-    /// Windows a drag sprang open, closed again when it ends.
+    /// Windows a drag sprang open, each from the one before or from a
+    /// window not sprung; closed again when the drag leaves them or ends.
     sprung: std.ArrayList(*FolderWindow) = .empty,
     /// The XDG user directories and their icons.
     special: std.ArrayList(Special) = .empty,
@@ -264,6 +265,18 @@ pub const App = struct {
     pub fn isSprung(app: *const App, w: *const FolderWindow) bool {
         for (app.sprung.items) |x| if (x == w) return true;
         return false;
+    }
+
+    /// The drag went into `w`: it left the windows sprung after it, or all
+    /// of them when `w` was not sprung, so they close.
+    pub fn dragEntered(app: *App, w: *const FolderWindow) void {
+        var keep: usize = 0;
+        for (app.sprung.items, 0..) |x, i| if (x == w) {
+            keep = i + 1;
+            break;
+        };
+        for (app.sprung.items[keep..]) |x| x.closeLater();
+        app.sprung.shrinkRetainingCapacity(keep);
     }
 
     /// Closes the windows a drag sprang open.
