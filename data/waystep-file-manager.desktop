@@ -4,6 +4,6 @@ Name=WayStep File Manager
 GenericName=File Manager
 Comment=Browse and organize files, one window per folder
 Exec=waystep-file-manager %U
-Icon=system-file-manager
+Icon=waystep-file-manager
 Categories=System;FileTools;FileManager;
 MimeType=inode/directory;

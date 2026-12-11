@@ -102,6 +102,10 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "waystep-file-manager", .root_module = mod });
     b.installArtifact(exe);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("data/waystep-file-manager.desktop"), .{ .custom = datadir }, "applications/waystep-file-manager.desktop").step);
+    for ([_][]const u8{ "128x128", "256x256" }) |size| {
+        const icon = b.fmt("icons/hicolor/{s}/apps/waystep-file-manager.png", .{size});
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path(b.fmt("data/{s}", .{icon})), .{ .custom = datadir }, icon).step);
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.addPassthruArgs();
