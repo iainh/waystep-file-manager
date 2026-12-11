@@ -579,13 +579,8 @@ pub const FolderWindow = struct {
 
     /// Shows the scrollers the items need, and keeps the scroll within them.
     fn clampScroll(w: *FolderWindow) void {
-        // Icons moved above or left of the origin can be scrolled to.
-        var min_x: i32 = 0;
-        var min_y: i32 = 0;
-        for (w.slots.items) |s| {
-            min_x = @min(min_x, s.x - margin);
-            min_y = @min(min_y, s.y - margin);
-        }
+        const min_x = w.minScroll(false);
+        const min_y = w.minScroll(true);
         // The well's height does not depend on either scroller; its width
         // depends on the vertical one.
         w.vbar_shown = w.extent_h - min_y > w.geometry().viewport.h;
@@ -722,9 +717,11 @@ pub const FolderWindow = struct {
         }
     }
 
-    /// How far above or left of the origin moved icons reach.
+    /// How far above or left of the origin moved icons reach, so they
+    /// can be scrolled to. The list's rows start at the origin.
     fn minScroll(w: *const FolderWindow, vertical: bool) i32 {
         var v: i32 = 0;
+        if (w.state.view == .list) return v;
         for (w.slots.items) |s| v = @min(v, (if (vertical) s.y else s.x) - margin);
         return v;
     }
