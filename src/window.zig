@@ -119,6 +119,9 @@ pub const FolderWindow = struct {
     extent_h: i32 = 0,
     layout_dirty: bool = true,
     layout_width: i32 = 0,
+    /// Whether the items overflow the well, and so show each scroller.
+    vbar_shown: bool = false,
+    hbar_shown: bool = false,
 
     mx: i32 = -1,
     my: i32 = -1,
@@ -379,10 +382,11 @@ pub const FolderWindow = struct {
         viewport: Rect,
         /// The list's column titles.
         header: ?Rect,
-        vbar: Rect,
+        /// The scrollers, when the items overflow the well.
+        vbar: ?Rect,
         status: Rect,
         path_button: Rect,
-        hbar: Rect,
+        hbar: ?Rect,
     };
 
     fn geometry(w: *const FolderWindow) Geometry {
@@ -390,7 +394,9 @@ pub const FolderWindow = struct {
         const status_h = @max(scroller_w + 6, fh + 10);
         const W = w.width;
         const H = w.height;
-        const well: Rect = .{ .x = scroller_w + 4, .y = 2, .w = W - scroller_w - 6, .h = H - status_h - 3 };
+        // Without the scroller, the well takes its place.
+        const left: i32 = if (w.vbar_shown) scroller_w + 2 else 0;
+        const well: Rect = .{ .x = left + 2, .y = 2, .w = W - left - 4, .h = H - status_h - 3 };
         var vp: Rect = .{ .x = well.x + 2, .y = well.y + 2, .w = well.w - 4, .h = well.h - 4 };
         var header: ?Rect = null;
         if (w.state.view == .list) {
@@ -405,10 +411,10 @@ pub const FolderWindow = struct {
             .well = well,
             .viewport = vp,
             .header = header,
-            .vbar = .{ .x = 2, .y = 2, .w = scroller_w, .h = well.h },
+            .vbar = if (w.vbar_shown) .{ .x = 2, .y = 2, .w = scroller_w, .h = well.h } else null,
             .status = .{ .x = 0, .y = sy, .w = W, .h = status_h },
             .path_button = .{ .x = 3, .y = sy + 3, .w = scroller_w + 14, .h = status_h - 6 },
-            .hbar = .{ .x = W - hbar_w - 3, .y = sy + 3 + @divTrunc(status_h - 6 - scroller_w, 2), .w = hbar_w, .h = scroller_w },
+            .hbar = if (w.hbar_shown) .{ .x = W - hbar_w - 3, .y = sy + 3 + @divTrunc(status_h - 6 - scroller_w, 2), .w = hbar_w, .h = scroller_w } else null,
         };
     }
 
@@ -424,9 +430,14 @@ pub const FolderWindow = struct {
     }
 
     fn layoutIfNeeded(w: *FolderWindow) void {
-        const g = w.geometry();
-        if (!w.layout_dirty and w.layout_width == g.viewport.w) return;
-        w.layout(g.viewport);
+        // Showing or hiding the vertical scroller changes the width laid
+        // out, so lay out again. A narrower well never needs fewer rows,
+        // so this settles by the second pass.
+        for (0..3) |_| {
+            const g = w.geometry();
+            if (!w.layout_dirty and w.layout_width == g.viewport.w) return;
+            w.layout(g.viewport);
+        }
     }
 
     /// Sorts the shown entries and gives each a place: its own when it was
@@ -566,8 +577,8 @@ pub const FolderWindow = struct {
         w.settle(moved.items);
     }
 
+    /// Shows the scrollers the items need, and keeps the scroll within them.
     fn clampScroll(w: *FolderWindow) void {
-        const g = w.geometry();
         // Icons moved above or left of the origin can be scrolled to.
         var min_x: i32 = 0;
         var min_y: i32 = 0;
@@ -575,6 +586,11 @@ pub const FolderWindow = struct {
             min_x = @min(min_x, s.x - margin);
             min_y = @min(min_y, s.y - margin);
         }
+        // The well's height does not depend on either scroller; its width
+        // depends on the vertical one.
+        w.vbar_shown = w.extent_h - min_y > w.geometry().viewport.h;
+        const g = w.geometry();
+        w.hbar_shown = w.extent_w - min_x > g.viewport.w;
         w.scroll_x = std.math.clamp(w.scroll_x, min_x, @max(min_x, w.extent_w - g.viewport.w));
         w.scroll_y = std.math.clamp(w.scroll_y, min_y, @max(min_y, w.extent_h - g.viewport.h));
     }
@@ -696,7 +712,7 @@ pub const FolderWindow = struct {
         if (g.header) |h| w.paintHeader(frame, h);
         wings.well(cv, g.well.x, g.well.y, g.well.w, g.well.h, false);
         const vp = g.viewport;
-        widgets.paintScroller(cv, g.vbar, true, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
+        if (g.vbar) |r| widgets.paintScroller(cv, r, true, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
         w.paintStatus(frame, g);
         if (w.rename) |*r| {
             const fr = w.renameRect(g);
@@ -949,9 +965,11 @@ pub const FolderWindow = struct {
         }
         const tx = pb.x + pb.w + 8;
         var fb: [256]u8 = undefined;
-        const tcv = cv.clipped(tx, st.y, g.hbar.x - 6, st.y + st.h);
-        wings.drawString(tcv, sf, wings.black, tx, st.y + @divTrunc(st.h - fh, 2), menu.fit(sf, text, g.hbar.x - 6 - tx, &fb));
-        widgets.paintScroller(cv, g.hbar, false, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false), w.heldArrow(false));
+        // Without the scroller, the text may reach the window's edge.
+        const tx1 = if (g.hbar) |r| r.x - 6 else st.x + st.w - 6;
+        const tcv = cv.clipped(tx, st.y, tx1, st.y + st.h);
+        wings.drawString(tcv, sf, wings.black, tx, st.y + @divTrunc(st.h - fh, 2), menu.fit(sf, text, tx1 - tx, &fb));
+        if (g.hbar) |r| widgets.paintScroller(cv, r, false, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false), w.heldArrow(false));
     }
 
     /// The arrow held down on the vertical or the horizontal scroller.
@@ -1018,7 +1036,7 @@ pub const FolderWindow = struct {
 
     fn dragScroller(w: *FolderWindow, sd: ScrollDrag, x: i32, y: i32) void {
         const g = w.geometry();
-        const r = if (sd.vertical) g.vbar else g.hbar;
+        const r = (if (sd.vertical) g.vbar else g.hbar) orelse return;
         const v = w.axis(sd.vertical);
         const p = widgets.scrollerParts(r, sd.vertical, v[0], v[1], v[2]);
         const k = p.knob orelse return;
@@ -1332,8 +1350,8 @@ pub const FolderWindow = struct {
         }
         w.rename_at = null;
         if (button == c.BTN_LEFT) {
-            if (g.vbar.contains(x, y)) return w.pressScroller(g.vbar, true, x, y);
-            if (g.hbar.contains(x, y)) return w.pressScroller(g.hbar, false, x, y);
+            if (g.vbar) |r| if (r.contains(x, y)) return w.pressScroller(r, true, x, y);
+            if (g.hbar) |r| if (r.contains(x, y)) return w.pressScroller(r, false, x, y);
             if (g.path_button.contains(x, y)) return w.openPathMenu(g);
             if (g.header) |h| if (h.contains(x, y)) return w.pressHeader(h, x);
         }
