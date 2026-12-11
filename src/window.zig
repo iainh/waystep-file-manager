@@ -100,6 +100,18 @@ const Rename = struct {
 
 /// A list view column.
 const Column = struct { title: []const u8, key: folder_mod.SortKey, width: i32 };
+/// The list's columns' titles, and their widths until set by hand; the
+/// name's stretches to fill the window.
+const column_titles = [4][]const u8{ "Name", "Size", "Modified", "Kind" };
+const column_widths = [4]i32{ 180, 80, 150, 150 };
+/// The narrowest a column can be dragged.
+const min_column = 40;
+/// How near a column title's edge the pointer grabs it.
+const column_grab = 3;
+
+/// A list column's edge being dragged, and where the column starts in
+/// content coordinates.
+const ColumnDrag = struct { index: usize, left: i32 };
 
 pub const FolderWindow = struct {
     app: *App,
@@ -130,6 +142,7 @@ pub const FolderWindow = struct {
     last_click_entry: ?usize = null,
     band: ?Band = null,
     scroll_drag: ?ScrollDrag = null,
+    column_drag: ?ColumnDrag = null,
     held_arrow: ?HeldArrow = null,
     /// The item a drag would drop into, by entry index, or the window
     /// itself (`drop_here`).
@@ -419,14 +432,30 @@ pub const FolderWindow = struct {
     }
 
     fn columns(w: *const FolderWindow, vp_w: i32) [4]Column {
-        _ = w;
-        const fixed = 80 + 150 + 150;
-        return .{
-            .{ .title = "Name", .key = .name, .width = @max(180, vp_w - fixed) },
-            .{ .title = "Size", .key = .size, .width = 80 },
-            .{ .title = "Modified", .key = .modified, .width = 150 },
-            .{ .title = "Kind", .key = .kind, .width = 150 },
-        };
+        var cols: [4]Column = undefined;
+        var rest: i32 = 0;
+        for (&cols, 0..) |*col, i| {
+            const set = w.state.columns[i];
+            col.* = .{ .title = column_titles[i], .key = @fromBackingInt(@intCast(i)), .width = if (set > 0) set else column_widths[i] };
+            if (i > 0) rest += col.width;
+        }
+        if (w.state.columns[0] == 0) cols[0].width = @max(column_widths[0], vp_w - rest);
+        // The last column takes what space the others leave.
+        const total = cols[0].width + rest;
+        if (total < vp_w) cols[3].width += vp_w - total;
+        return cols;
+    }
+
+    /// The column whose title's right edge is at (x, y), in the header.
+    fn columnEdge(w: *const FolderWindow, h: Rect, x: i32, y: i32) ?ColumnDrag {
+        if (!h.contains(x, y)) return null;
+        var left: i32 = 0;
+        for (w.columns(w.geometry().viewport.w), 0..) |col, i| {
+            const edge = h.x - w.scroll_x + left + col.width;
+            if (@abs(x - edge) <= column_grab) return .{ .index = i, .left = left };
+            left += col.width;
+        }
+        return null;
     }
 
     fn layoutIfNeeded(w: *FolderWindow) void {
@@ -1050,6 +1079,13 @@ pub const FolderWindow = struct {
         w.surface.redraw();
     }
 
+    fn dragColumn(w: *FolderWindow, cd: ColumnDrag, x: i32) void {
+        const h = w.geometry().header orelse return;
+        w.state.columns[cd.index] = @max(min_column, x - h.x + w.scroll_x - cd.left);
+        w.layout_dirty = true;
+        w.surface.redraw();
+    }
+
     // ---- selection ----
 
     /// The selected entries' paths, owned by the caller (free with
@@ -1293,6 +1329,7 @@ pub const FolderWindow = struct {
         w.mx = x;
         w.my = y;
         if (w.scroll_drag) |sd| return w.dragScroller(sd, x, y);
+        if (w.column_drag) |cd| return w.dragColumn(cd, x);
         if (w.rename_drag) {
             if (w.rename) |*r| r.field.drag(x - r.field.rect.x);
             w.surface.redraw();
@@ -1308,7 +1345,12 @@ pub const FolderWindow = struct {
             w.clampScroll();
             return w.updateBand();
         }
-        const p = &(w.press orelse return);
+        const p = &(w.press orelse {
+            // Over a column title's edge, the pointer shows it can be dragged.
+            const on_edge = if (g.header) |h| w.columnEdge(h, x, y) != null else false;
+            w.surface.setCursor(if (on_edge) c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE else c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+            return;
+        });
         if (p.dragged) return;
         if (@abs(x - p.x) < drag_threshold and @abs(y - p.y) < drag_threshold) return;
         p.dragged = true;
@@ -1350,7 +1392,7 @@ pub const FolderWindow = struct {
             if (g.vbar) |r| if (r.contains(x, y)) return w.pressScroller(r, true, x, y);
             if (g.hbar) |r| if (r.contains(x, y)) return w.pressScroller(r, false, x, y);
             if (g.path_button.contains(x, y)) return w.openPathMenu(g);
-            if (g.header) |h| if (h.contains(x, y)) return w.pressHeader(h, x);
+            if (g.header) |h| if (h.contains(x, y)) return w.pressHeader(h, x, y);
         }
         if (!g.viewport.contains(x, y)) return;
         const cp = w.toContent(g, x, y);
@@ -1408,6 +1450,7 @@ pub const FolderWindow = struct {
         _ = y;
         if (button != c.BTN_LEFT) return;
         w.scroll_drag = null;
+        w.column_drag = null;
         w.rename_drag = false;
         if (w.held_arrow != null) {
             w.held_arrow = null;
@@ -1440,8 +1483,13 @@ pub const FolderWindow = struct {
         w.surface.redraw();
     }
 
-    /// A click on a list column's title sorts by it, or reverses the order.
-    fn pressHeader(w: *FolderWindow, h: Rect, x: i32) void {
+    /// A press on a list column title's edge resizes the column; a click
+    /// on the title sorts by it, or reverses the order.
+    fn pressHeader(w: *FolderWindow, h: Rect, x: i32, y: i32) void {
+        if (w.columnEdge(h, x, y)) |cd| {
+            w.column_drag = cd;
+            return;
+        }
         var cx = h.x - w.scroll_x;
         for (w.columns(w.geometry().viewport.w)) |col| {
             if (x >= cx and x < cx + col.width) {

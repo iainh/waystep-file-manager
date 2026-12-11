@@ -11,6 +11,7 @@
 //!     sort name ascending
 //!     hidden no
 //!     aligned yes
+//!     columns 300 0 0 0
 //!     icon 24 16 holiday.jpg
 //!     mini 8 4 holiday.jpg
 //!
@@ -35,6 +36,9 @@ pub const State = struct {
     hidden: bool = false,
     /// Icons moved by hand snap to the grid.
     aligned: bool = true,
+    /// The list's column widths, in the order of `SortKey`, as set by
+    /// hand; 0 for the default.
+    columns: [4]i32 = .{ 0, 0, 0, 0 },
     /// Names (owned) to places, one map per icon view.
     icons: std.StringHashMapUnmanaged(Place) = .empty,
     mini: std.StringHashMapUnmanaged(Place) = .empty,
@@ -100,6 +104,8 @@ pub const State = struct {
                 s.hidden = std.mem.eql(u8, it.next() orelse "", "yes");
             } else if (std.mem.eql(u8, key, "aligned")) {
                 s.aligned = !std.mem.eql(u8, it.next() orelse "", "no");
+            } else if (std.mem.eql(u8, key, "columns")) {
+                for (&s.columns) |*cw| cw.* = @max(0, std.fmt.parseInt(i32, it.next() orelse break, 10) catch 0);
             } else if (std.mem.eql(u8, key, "icon") or std.mem.eql(u8, key, "mini")) {
                 const x = std.fmt.parseInt(i32, it.next() orelse continue, 10) catch continue;
                 const y = std.fmt.parseInt(i32, it.next() orelse continue, 10) catch continue;
@@ -129,6 +135,7 @@ pub const State = struct {
             s.width,                                         s.height,                      s.view,                         s.sort,
             if (s.descending) "descending" else "ascending", if (s.hidden) "yes" else "no", if (s.aligned) "yes" else "no",
         });
+        try w.print("columns {d} {d} {d} {d}\n", .{ s.columns[0], s.columns[1], s.columns[2], s.columns[3] });
         inline for (.{ .{ "icon", &s.icons }, .{ "mini", &s.mini } }) |e| {
             var it = e[1].iterator();
             while (it.next()) |kv| {
@@ -238,7 +245,7 @@ pub fn makePath(path: [:0]const u8) void {
 }
 
 test "state round trip" {
-    var s: State = .{ .width = 500, .height = 300, .view = .mini, .sort = .size, .descending = true, .hidden = true, .aligned = false };
+    var s: State = .{ .width = 500, .height = 300, .view = .mini, .sort = .size, .descending = true, .hidden = true, .aligned = false, .columns = .{ 240, 0, 0, 95 } };
     defer s.deinit();
     s.setPlace(.icons, "a b.txt", .{ .x = 10, .y = -4 });
     s.setPlace(.mini, "line\nbreak\\x", .{ .x = 3, .y = 7 });
@@ -251,6 +258,7 @@ test "state round trip" {
     try std.testing.expectEqual(View.mini, r.view);
     try std.testing.expectEqual(SortKey.size, r.sort);
     try std.testing.expect(r.descending and r.hidden and !r.aligned);
+    try std.testing.expectEqual([4]i32{ 240, 0, 0, 95 }, r.columns);
     // Folders saved before Keep Aligned existed get it.
     try std.testing.expect(State.parse("path /tmp/x\nview icons\n").aligned);
     try std.testing.expectEqual(Place{ .x = 10, .y = -4 }, r.icons.get("a b.txt").?);
