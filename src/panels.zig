@@ -485,8 +485,8 @@ pub const Panel = struct {
             const cv = ui.cv();
             wings.fill(cv, bar.x, bar.y, bar.w, bar.h, wings.white);
             const fw: i32 = @intFromFloat(@as(f64, @floatFromInt(bar.w - 4)) * std.math.clamp(frac, 0, 1));
-            wings.fill(cv, bar.x + 2, bar.y + 2, fw, bar.h - 4, wings.dark_gray);
-            wings.drawRelief(cv, bar.x, bar.y, bar.w, bar.h, .sunken);
+            wings.gradient(cv, bar.x + 2, bar.y + 2, fw, bar.h - 4, wings.accent_top, wings.accent_bottom, false);
+            wings.well(cv, bar.x, bar.y, bar.w, bar.h, false);
         }
         var sb: [128]u8 = undefined;
         var s1: [32]u8 = undefined;
