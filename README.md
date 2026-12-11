@@ -20,8 +20,9 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   again when the drag ends.
 - **Tracker's navigation menus:** the path button and the Contents and Go
   entries cascade through folders without opening windows.
-- **NeXT-style windows:** a sunken well with the scroller on the left, and
-  a status bar with the path button, item count and free space.
+- **NeXT-style windows:** the items reach the window's edges, with the
+  scroller on the left when they overflow, and a status bar with the
+  path button, item count and free space.
 - **File work:** rename in place (click a selected name, or F2), New
   Folder, New from Template, Duplicate, Make Link, Cut, Copy and Paste
   (shared with GNOME and KDE file managers), Move to Trash, Restore and

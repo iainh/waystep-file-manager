@@ -1,8 +1,8 @@
 //! A folder's window: its items as large icons, mini icons or a list, each
-//! where it was left, as in BeOS's Tracker, drawn the NeXT way: a sunken
-//! well with the scroller on its left, and a status bar below with the
-//! path button, the item count and the free space, beside the horizontal
-//! scroller.
+//! where it was left, as in BeOS's Tracker, drawn the NeXT way: the
+//! items reach the window's edges, with the scroller on their left when
+//! they overflow, and a status bar below with the path button, the item
+//! count and the free space, beside the horizontal scroller.
 //!
 //! Icons can be moved anywhere in the window; those never moved flow in
 //! the sort order around those that were. Dragging icons onto a folder or
@@ -406,7 +406,8 @@ pub const FolderWindow = struct {
     }
 
     const Geometry = struct {
-        /// The sunken well, and inside it the part that scrolls.
+        /// The content area, reaching the window's edges, and inside it the
+        /// part that scrolls.
         well: Rect,
         viewport: Rect,
         /// The list's column titles.
@@ -424,9 +425,9 @@ pub const FolderWindow = struct {
         const W = w.width;
         const H = w.height;
         // Without the scroller, the well takes its place.
-        const left: i32 = if (w.vbar_shown) scroller_w + 2 else 0;
-        const well: Rect = .{ .x = left + 2, .y = 2, .w = W - left - 4, .h = H - status_h - 3 };
-        var vp: Rect = .{ .x = well.x + 2, .y = well.y + 2, .w = well.w - 4, .h = well.h - 4 };
+        const left: i32 = if (w.vbar_shown) scroller_w else 0;
+        const well: Rect = .{ .x = left, .y = 0, .w = W - left, .h = H - status_h };
+        var vp = well;
         var header: ?Rect = null;
         if (w.state.view == .list) {
             const hh: i32 = @as(i32, @intCast(w.app.style.normal().height)) + 6;
@@ -440,7 +441,7 @@ pub const FolderWindow = struct {
             .well = well,
             .viewport = vp,
             .header = header,
-            .vbar = if (w.vbar_shown) .{ .x = 2, .y = 2, .w = scroller_w, .h = well.h } else null,
+            .vbar = if (w.vbar_shown) .{ .x = 0, .y = 0, .w = scroller_w, .h = well.h } else null,
             .status = .{ .x = 0, .y = sy, .w = W, .h = status_h },
             .path_button = .{ .x = 3, .y = sy + 3, .w = scroller_w + 14, .h = status_h - 6 },
             .hbar = if (w.hbar_shown) .{ .x = W - hbar_w - 3, .y = sy + 3 + @divTrunc(status_h - 6 - scroller_w, 2), .w = hbar_w, .h = scroller_w } else null,
@@ -750,7 +751,6 @@ pub const FolderWindow = struct {
         wings.fill(cv, g.well.x, g.well.y, g.well.w, g.well.h, paper);
         w.paintItems(frame, g);
         if (g.header) |h| w.paintHeader(frame, h);
-        wings.well(cv, g.well.x, g.well.y, g.well.w, g.well.h, false);
         const vp = g.viewport;
         if (g.vbar) |r| widgets.paintScroller(cv, r, true, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
         w.paintStatus(frame, g);
@@ -981,7 +981,9 @@ pub const FolderWindow = struct {
         const cv = frame.cv;
         const st = g.status;
         wings.gradient(cv, st.x, st.y, st.w, st.h, .{ .r = 0xec, .g = 0xec, .b = 0xec }, wings.gray, false);
-        wings.line(cv, st.x, st.y, st.x + st.w - 1, st.y, wings.white);
+        // A dark line parts it from the content, which reaches it.
+        wings.line(cv, st.x, st.y, st.x + st.w - 1, st.y, wings.dark_gray);
+        wings.line(cv, st.x, st.y + 1, st.x + st.w - 1, st.y + 1, wings.white);
         // The path button: the folder's icon, opening its parents.
         const pb = g.path_button;
         const pushed = w.path_menu_open and app.menus.isOpen();
