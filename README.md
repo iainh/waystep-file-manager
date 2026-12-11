@@ -15,6 +15,9 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   place; with Keep Aligned (on by default) a dropped icon snaps to the
   nearest grid cell, or the next free one when that is taken. Clean Up
   lays them out again in the sort order.
+- **Spring-loaded folders:** a drag that rests on a folder opens its
+  window, so the drag can go on into it; windows opened this way close
+  again when the drag ends.
 - **Tracker's navigation menus:** the path button and the Contents and Go
   entries cascade through folders without opening windows.
 - **NeXT-style windows:** a sunken well with the scroller on the left, and

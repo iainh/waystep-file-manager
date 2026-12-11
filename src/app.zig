@@ -105,6 +105,8 @@ pub const App = struct {
     tick_fd: i32,
     ticking: bool = false,
     drag: ?Drag = null,
+    /// Windows a drag sprang open, closed again when it ends.
+    sprung: std.ArrayList(*FolderWindow) = .empty,
     /// The XDG user directories and their icons.
     special: std.ArrayList(Special) = .empty,
     templates: ?[]const u8 = null,
@@ -212,6 +214,10 @@ pub const App = struct {
             _ = app.windows.orderedRemove(i);
             break;
         };
+        for (app.sprung.items, 0..) |x, i| if (x == w) {
+            _ = app.sprung.swapRemove(i);
+            break;
+        };
         if (app.drag) |d| if (d.origin == w) app.endDrag();
         app.maybeQuit();
     }
@@ -244,6 +250,26 @@ pub const App = struct {
     /// The Disks windows show whether the Trash is full.
     pub fn refreshDisks(app: *App) void {
         for (app.windows.items) |w| if (w.folder.disks) w.reloadNow();
+    }
+
+    /// Opens the folder a drag rests on, so the drag can go on into it.
+    /// A window it opens closes again when the drag ends; one open
+    /// already only comes forward.
+    pub fn springOpen(app: *App, path: []const u8) void {
+        const n = app.windows.items.len;
+        const w = app.openFolder(path) orelse return;
+        if (app.windows.items.len > n) app.sprung.append(gpa, w) catch {};
+    }
+
+    pub fn isSprung(app: *const App, w: *const FolderWindow) bool {
+        for (app.sprung.items) |x| if (x == w) return true;
+        return false;
+    }
+
+    /// Closes the windows a drag sprang open.
+    pub fn closeSprung(app: *App) void {
+        for (app.sprung.items) |w| w.closeLater();
+        app.sprung.clearRetainingCapacity();
     }
 
     // ---- opening ----
@@ -570,6 +596,8 @@ pub const App = struct {
 
     pub fn beginDrag(app: *App, origin: *FolderWindow, paths: []const []const u8, icon: ?*raster.Image, press: [2]i32) void {
         app.endDrag();
+        // Windows an earlier drag from another program sprang open stay.
+        app.sprung.clearRetainingCapacity();
         var d: Drag = .{ .origin = origin, .press = press };
         for (paths) |p| d.paths.append(gpa, gpa.dupeSentinel(u8, p, 0) catch continue) catch {};
         app.drag = d;
@@ -582,6 +610,7 @@ pub const App = struct {
     fn onDragDone(ctx: *anyopaque) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         app.endDrag();
+        app.closeSprung();
         app.redrawAll();
     }
 

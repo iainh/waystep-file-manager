@@ -46,6 +46,8 @@ const double_click_ms = 400;
 const rename_delay_ms = 600;
 const reload_delay_ms = 120;
 const typeahead_ms = 1000;
+/// How long a drag rests on a folder before it springs open.
+const spring_delay_ms = 700;
 /// The lines a large icon's name may take, as in Plasma's folder view.
 const label_lines = 2;
 
@@ -166,6 +168,10 @@ pub const FolderWindow = struct {
     timer_fd: i32,
     reload_at: ?i64 = null,
     rename_at: ?i64 = null,
+    /// The folder a drag rests on, by entry index, and when it springs
+    /// open.
+    spring_entry: ?usize = null,
+    spring_at: ?i64 = null,
 
     pub fn create(app: *App, path: []const u8) !*FolderWindow {
         const disks = std.mem.eql(u8, path, Folder.disks_path);
@@ -312,6 +318,7 @@ pub const FolderWindow = struct {
         w.folder.typeAll(&w.app.db);
         w.applyPlaces();
         w.drop_target = null;
+        w.aimSpring(null);
         w.layout_dirty = true;
         w.measureFree();
         w.surface.redraw();
@@ -351,7 +358,7 @@ pub const FolderWindow = struct {
 
     fn armTimer(w: *FolderWindow) void {
         var next: ?i64 = null;
-        for ([_]?i64{ w.reload_at, w.rename_at }) |t| if (t) |v| {
+        for ([_]?i64{ w.reload_at, w.rename_at, w.spring_at }) |t| if (t) |v| {
             next = if (next) |n| @min(n, v) else v;
         };
         var spec = std.mem.zeroes(c.struct_itimerspec);
@@ -375,6 +382,13 @@ pub const FolderWindow = struct {
                 w.rename_pending = null;
                 defer gpa.free(name);
                 w.startRename(name);
+            }
+        };
+        if (w.spring_at) |t| if (t <= now) {
+            w.spring_at = null;
+            if (w.spring_entry) |i| {
+                var pb: [std.fs.max_path_bytes]u8 = undefined;
+                w.app.springOpen(w.folder.entries.items[i].path(w.folder, &pb));
             }
         };
         w.armTimer();
@@ -1617,6 +1631,15 @@ pub const FolderWindow = struct {
         return .{ .entry = null, .here = !w.folder.disks and !w.isTrash() or (w.isTrash() and !own) };
     }
 
+    /// Times how long a drag rests on a folder (`entry`), to spring it
+    /// open; null when it is on none.
+    fn aimSpring(w: *FolderWindow, entry: ?usize) void {
+        if (entry == w.spring_entry) return;
+        w.spring_entry = entry;
+        w.spring_at = if (entry != null) ops.monotonicMs() + spring_delay_ms else null;
+        w.armTimer();
+    }
+
     fn onDnd(ctx: *anyopaque, ev: display.Dnd) display.DndReply {
         const w: *FolderWindow = @ptrCast(@alignCast(ctx));
         const own = if (w.app.drag) |d| d.origin == w else false;
@@ -1630,13 +1653,17 @@ pub const FolderWindow = struct {
                 const t = w.dropAt(p[0], p[1]);
                 w.drop_target = t.entry;
                 w.drop_here = t.here;
+                w.aimSpring(t.entry);
                 w.ghost = if (own and t.entry == null and w.state.view != .list and w.geometry().well.contains(p[0], p[1])) p else null;
                 w.surface.redraw();
                 if (t.entry != null) return .move;
                 if (own) return if (w.ghost != null) .move else .none;
+                // A sprung window takes a drop as its folder's icon would.
+                if (t.here and w.app.isSprung(w)) return .move;
                 return if (t.here) .copy else .none;
             },
             .leave => {
+                w.aimSpring(null);
                 w.drop_target = null;
                 w.drop_here = false;
                 w.ghost = null;
@@ -1644,11 +1671,15 @@ pub const FolderWindow = struct {
                 return .none;
             },
             .drop => |d| {
+                w.aimSpring(null);
                 defer {
                     w.drop_target = null;
                     w.drop_here = false;
                     w.ghost = null;
                     w.surface.redraw();
+                    // Another program's drag ends here; the file manager's
+                    // own close them when they end, wherever that is.
+                    if (w.app.drag == null) w.app.closeSprung();
                 }
                 const t = w.dropAt(d.x, d.y);
                 if (own and t.entry == null) {
