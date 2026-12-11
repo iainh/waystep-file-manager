@@ -60,6 +60,7 @@ pub const Cmd = enum(u32) {
     sort_kind,
     sort_reverse,
     clean_up,
+    keep_aligned,
     select_all,
     open_parent,
     open_disks,

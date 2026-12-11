@@ -10,6 +10,10 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   size, view, sort order, hidden-file setting and where its icons were put.
 - **Three views:** large icons (with thumbnails of pictures), mini icons
   and a list with sortable columns.
+- **Icons stay where they are put.** Moving an icon fixes every icon's
+  place; with Keep Aligned (on by default) a dropped icon snaps to the
+  nearest grid cell, or the next free one when that is taken. Clean Up
+  lays them out again in the sort order.
 - **Tracker's navigation menus:** the path button and the Contents and Go
   entries cascade through folders without opening windows.
 - **NeXT-style windows:** a sunken well with the scroller on the left, and

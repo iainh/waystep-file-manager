@@ -30,6 +30,7 @@ const ops = @import("ops.zig");
 const menu = @import("menu.zig");
 const mime_mod = @import("mime.zig");
 const panels = @import("panels.zig");
+const grid_mod = @import("grid.zig");
 
 const gpa = std.heap.c_allocator;
 const Rect = wings.Rect;
@@ -456,23 +457,11 @@ pub const FolderWindow = struct {
             w.clampScroll();
             return;
         }
-        const ncols: u32 = @intCast(@max(1, @divTrunc(vp.w - margin, m.cell_w)));
-        // The cells moved icons cover.
-        var taken: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer taken.deinit(gpa);
-        for (order.items) |i| {
-            const p = f.entries.items[i].pos orelse continue;
-            const c0 = @divFloor(p[0] - margin, m.cell_w);
-            const c1 = @divFloor(p[0] - margin + m.cell_w - 1, m.cell_w);
-            const r0 = @divFloor(p[1] - margin, m.cell_h);
-            const r1 = @divFloor(p[1] - margin + m.cell_h - 1, m.cell_h);
-            var r = @max(r0, 0);
-            while (r <= r1) : (r += 1) {
-                var col = @max(c0, 0);
-                while (col <= c1 and col < ncols) : (col += 1) taken.put(gpa, @as(u32, @intCast(r)) * ncols + @as(u32, @intCast(col)), {}) catch {};
-            }
-        }
-        var next: u32 = 0;
+        // The cells placed icons cover; the rest fill the free ones in order.
+        var gr = w.grid();
+        defer gr.deinit();
+        for (order.items) |i| if (f.entries.items[i].pos) |p| gr.takeItem(p[0], p[1]);
+        var next: grid_mod.Cell = .{ .col = 0, .row = 0 };
         var ew: i32 = 0;
         var eh: i32 = 0;
         for (order.items) |i| {
@@ -483,10 +472,9 @@ pub const FolderWindow = struct {
                 x = p[0];
                 y = p[1];
             } else {
-                while (taken.contains(next)) next += 1;
-                x = margin + @as(i32, @intCast(next % ncols)) * m.cell_w;
-                y = margin + @as(i32, @intCast(next / ncols)) * m.cell_h;
-                next += 1;
+                next = gr.firstFree(next);
+                gr.take(next);
+                x, y = gr.at(next);
             }
             w.slots.append(gpa, .{ .entry = i, .x = x, .y = y }) catch {};
             ew = @max(ew, x + m.cell_w + margin);
@@ -495,6 +483,84 @@ pub const FolderWindow = struct {
         w.extent_w = ew;
         w.extent_h = eh;
         w.clampScroll();
+    }
+
+    /// The cells of the icon views, as wide as the window last laid out.
+    fn grid(w: *const FolderWindow) grid_mod.Grid {
+        const m = w.metrics();
+        return .{ .cell_w = m.cell_w, .cell_h = m.cell_h, .margin = margin, .cols = @max(1, @divTrunc(w.layout_width - margin, m.cell_w)), .gpa = gpa };
+    }
+
+    /// With Keep Aligned, snaps icons moved by hand (`moved`, by where each
+    /// was let go) to the cell nearest each, as Nautilus and Plasma do. An
+    /// icon whose cell another holds takes the next free cell in reading
+    /// order; cells the moved icons leave are free.
+    fn snap(w: *FolderWindow, moved: []Slot) void {
+        if (!w.state.aligned) return;
+        const moving = gpa.alloc(bool, w.folder.entries.items.len) catch return;
+        defer gpa.free(moving);
+        @memset(moving, false);
+        for (moved) |s| moving[s.entry] = true;
+        var gr = w.grid();
+        defer gr.deinit();
+        for (w.slots.items) |s| if (!moving[s.entry]) gr.takeItem(s.x, s.y);
+        for (moved) |*s| {
+            const cell = gr.firstFree(gr.nearest(s.x, s.y));
+            gr.take(cell);
+            s.x, s.y = gr.at(cell);
+        }
+    }
+
+    /// Puts icons moved by hand where they snap to, and keeps every other
+    /// icon where it is now, so they no longer flow into the cells the moved
+    /// ones left: Nautilus freezes a desktop's icons the same way.
+    fn settle(w: *FolderWindow, moved: []Slot) void {
+        w.snap(moved);
+        const to = gpa.alloc(?[2]i32, w.folder.entries.items.len) catch return;
+        defer gpa.free(to);
+        @memset(to, null);
+        for (moved) |s| to[s.entry] = .{ s.x, s.y };
+        for (w.slots.items) |s| {
+            const e = &w.folder.entries.items[s.entry];
+            const p = to[s.entry] orelse [2]i32{ s.x, s.y };
+            e.pos = p;
+            w.state.setPlace(w.state.view, e.name, .{ .x = p[0], .y = p[1] });
+        }
+        w.layout_dirty = true;
+    }
+
+    /// The selected icons moved by (dx, dy), where they would snap to.
+    fn dragged(w: *FolderWindow, dx: i32, dy: i32) std.ArrayList(Slot) {
+        w.layoutIfNeeded();
+        var moved: std.ArrayList(Slot) = .empty;
+        for (w.slots.items) |s| if (w.folder.entries.items[s.entry].selected)
+            moved.append(gpa, .{ .entry = s.entry, .x = s.x + dx, .y = s.y + dy }) catch {};
+        w.snap(moved.items);
+        return moved;
+    }
+
+    /// Snaps every icon to the grid when Keep Aligned is turned on, as
+    /// Nautilus's align_icons does: in reading order of the cells nearest
+    /// them, each takes its cell or the next free one.
+    fn alignIcons(w: *FolderWindow) void {
+        if (w.state.view == .list) return;
+        w.layoutIfNeeded();
+        var moved = std.ArrayList(Slot).initCapacity(gpa, w.slots.items.len) catch return;
+        defer moved.deinit(gpa);
+        moved.appendSliceAssumeCapacity(w.slots.items);
+        var gr = w.grid();
+        defer gr.deinit();
+        std.mem.sort(Slot, moved.items, &gr, struct {
+            fn less(g: *const grid_mod.Grid, a: Slot, b: Slot) bool {
+                const ca = g.nearest(a.x, a.y);
+                const cb = g.nearest(b.x, b.y);
+                if (ca.row != cb.row) return ca.row < cb.row;
+                if (ca.col != cb.col) return ca.col < cb.col;
+                if (a.y != b.y) return a.y < b.y;
+                return a.x < b.x;
+            }
+        }.less);
+        w.settle(moved.items);
     }
 
     fn clampScroll(w: *FolderWindow) void {
@@ -698,17 +764,16 @@ pub const FolderWindow = struct {
             }
             if (w.state.view == .list) w.paintColumns(cv, e, cols, r.row.y + oy, m.cell_h, ox, is_target);
         }
-        // Icons being moved within the window, faded at the pointer.
+        // Icons being moved within the window, faded where they would go.
         if (w.ghost) |gp| if (app.drag) |d| if (d.origin == w) {
             const cp = w.toContent(g, gp[0], gp[1]);
-            const dx = cp[0] - d.press[0];
-            const dy = cp[1] - d.press[1];
-            for (w.slots.items) |s| {
+            var moved = w.dragged(cp[0] - d.press[0], cp[1] - d.press[1]);
+            defer moved.deinit(gpa);
+            for (moved.items) |s| {
                 const e = &w.folder.entries.items[s.entry];
-                if (!e.selected) continue;
                 const r = w.itemRects(s, false);
                 const img = w.imageFor(e, px).img;
-                frame.image(cv, app.shaded(img, false), r.icon.x + ox + dx, r.icon.y + oy + dy, r.icon.w, r.icon.h);
+                frame.image(cv, app.shaded(img, false), r.icon.x + ox, r.icon.y + oy, r.icon.w, r.icon.h);
             }
         };
         if (w.band) |b| {
@@ -1488,17 +1553,10 @@ pub const FolderWindow = struct {
     /// Moves the selected icons by how far the pointer went since the press.
     fn moveSelected(w: *FolderWindow, x: i32, y: i32) void {
         const d = w.app.drag orelse return;
-        const g = w.geometry();
-        const cp = w.toContent(g, x, y);
-        const dx = cp[0] - d.press[0];
-        const dy = cp[1] - d.press[1];
-        for (w.slots.items) |s| {
-            const e = &w.folder.entries.items[s.entry];
-            if (!e.selected) continue;
-            e.pos = .{ s.x + dx, s.y + dy };
-            w.state.setPlace(w.state.view, e.name, .{ .x = s.x + dx, .y = s.y + dy });
-        }
-        w.layout_dirty = true;
+        const cp = w.toContent(w.geometry(), x, y);
+        var moved = w.dragged(cp[0] - d.press[0], cp[1] - d.press[1]);
+        defer moved.deinit(gpa);
+        w.settle(moved.items);
     }
 
     // ---- commands ----
@@ -1606,6 +1664,10 @@ pub const FolderWindow = struct {
                 w.scroll_y = 0;
                 w.layout_dirty = true;
             },
+            .keep_aligned => {
+                w.state.aligned = !w.state.aligned;
+                if (w.state.aligned) w.alignIcons();
+            },
             .select_all => {
                 for (w.slots.items) |s| f.entries.items[s.entry].selected = true;
             },
@@ -1656,10 +1718,14 @@ pub const FolderWindow = struct {
         if (w.folder.find(name)) |e| {
             e.selected = true;
             if (w.state.view != .list and g.viewport.contains(w.mx, w.my)) {
+                w.layoutIfNeeded();
                 const m = w.metrics();
                 const cp = w.toContent(g, w.mx, w.my);
-                e.pos = .{ cp[0] - @divTrunc(m.cell_w, 2), cp[1] - @divTrunc(m.icon, 2) - 4 };
-                w.state.setPlace(w.state.view, name, .{ .x = e.pos.?[0], .y = e.pos.?[1] });
+                for (w.slots.items) |s| if (&w.folder.entries.items[s.entry] == e) {
+                    var moved = [1]Slot{.{ .entry = s.entry, .x = cp[0] - @divTrunc(m.cell_w, 2), .y = cp[1] - @divTrunc(m.icon, 2) - 4 }};
+                    w.settle(&moved);
+                    break;
+                };
             }
         }
         w.layout_dirty = true;
@@ -1759,7 +1825,10 @@ pub const FolderWindow = struct {
             items.append(a, .{ .label = "Arrange By", .sub = sorts }) catch {};
             items.append(a, .{ .label = "Show Hidden Files", .key = "Ctrl+H", .cmd = cmd(.toggle_hidden), .check = f.show_hidden }) catch {};
         }
-        if (v != .list) items.append(a, .{ .label = "Clean Up", .key = "Ctrl+K", .cmd = cmd(.clean_up) }) catch {};
+        if (v != .list) {
+            items.append(a, .{ .label = "Clean Up", .key = "Ctrl+K", .cmd = cmd(.clean_up) }) catch {};
+            items.append(a, .{ .label = "Keep Aligned", .cmd = cmd(.keep_aligned), .check = w.state.aligned }) catch {};
+        }
         if (!f.disks) items.append(a, .{ .label = "Folder Info", .cmd = cmd(.folder_info) }) catch {};
         const go = a.dupe(menu.Item, &.{
             .{ .label = "Disks", .cmd = cmd(.open_disks) },

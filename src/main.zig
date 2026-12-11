@@ -88,6 +88,7 @@ test {
     _ = @import("apps.zig");
     _ = @import("folder.zig");
     _ = @import("state.zig");
+    _ = @import("grid.zig");
     _ = @import("ops.zig");
     _ = @import("style.zig");
     _ = @import("menu.zig");
