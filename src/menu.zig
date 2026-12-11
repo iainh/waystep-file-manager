@@ -297,13 +297,19 @@ pub const Menus = struct {
         }
         const ef = s.menu_font;
         const fh: i32 = @intCast(ef.height);
-        const tex = s.menuTexture(@intCast(w.width), @intCast(w.entry_h), false);
+        // One texture behind every entry, or one per entry, as MenuStyle
+        // says.
+        const entries_h = @as(i32, @intCast(w.items.len)) * w.entry_h;
+        const tex = s.menuTexture(@intCast(w.width), @intCast(if (s.menu_one_texture) entries_h else w.entry_h), false);
+        if (s.menu_one_texture) if (tex) |img| frame.image(cv, img, x0, y, w.width, entries_h);
         for (w.items, 0..) |it, i| {
             const ey = y + @as(i32, @intCast(i)) * w.entry_h;
             const lit = w.highlighted == i and it.enabled;
-            if (lit) {
+            if (lit and s.menu_one_texture) {
+                if (s.highlightImage()) |img| frame.image(cv, img, x0, ey, w.width, w.entry_h);
+            } else if (lit) {
                 wings.fill(cv, x0, ey, w.width, w.entry_h, Style.rgb(t.highlight_color));
-            } else if (tex) |img| frame.image(cv, img, x0, ey, w.width, w.entry_h);
+            } else if (!s.menu_one_texture) if (tex) |img| frame.image(cv, img, x0, ey, w.width, w.entry_h);
             const col = if (!it.enabled) Style.rgb(t.menu_disabled_color) else if (lit) Style.rgb(t.highlight_text_color) else Style.rgb(t.menu_text_color);
             var tx = x0 + 5;
             if (w.has_check) {

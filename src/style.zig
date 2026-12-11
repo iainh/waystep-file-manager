@@ -24,6 +24,12 @@ pub const Style = struct {
     theme: Theme,
     menu_title_font: *font.WMFont,
     menu_font: *font.WMFont,
+    /// MenuStyle: whether menus show one texture behind all their entries
+    /// (flat, single texture) instead of one per entry.
+    menu_one_texture: bool,
+    /// The highlight colour as a picture, to draw over a menu's texture,
+    /// which is a picture too.
+    highlight: ?*raster.Image,
     /// Rendered menu textures by size, so menus do not render gradients
     /// on every repaint.
     textures: std.ArrayList(struct { w: u32, h: u32, title: bool, img: *raster.Image }) = .empty,
@@ -37,10 +43,13 @@ pub const Style = struct {
         s.scr = try wings.Screen.init(s.lib, fontConfig(io, env, home, conf));
         s.small_font = s.scr.systemFontOfSize(@max(9, s.scr.config.default_font_size - 2)) catch s.scr.normal_font.retain();
         s.big_font = s.scr.boldSystemFontOfSize(s.scr.config.default_font_size + 4) catch s.scr.bold_font.retain();
-        s.theme = loadTheme(io, env, home, conf) catch try Theme.initDefaults(gpa);
+        const look = loadTheme(io, env, home, conf) catch Look{ .theme = try Theme.initDefaults(gpa), .menu_style = .flat };
+        s.theme = look.theme;
+        s.menu_one_texture = look.menu_style != .normal;
         s.menu_title_font = (s.lib.createFont(s.theme.menu_title_font) catch null) orelse s.scr.bold_font.retain();
         s.menu_font = (s.lib.createFont(s.theme.menu_text_font) catch null) orelse s.scr.normal_font.retain();
         s.textures = .empty;
+        s.highlight = null;
         return s;
     }
 
@@ -50,6 +59,16 @@ pub const Style = struct {
 
     pub fn bold(s: *const Style) *font.WMFont {
         return s.scr.bold_font;
+    }
+
+    /// The highlight colour as a 1x1 picture.
+    pub fn highlightImage(s: *Style) ?*raster.Image {
+        if (s.highlight) |img| return img;
+        const img = raster.Image.create(gpa, 1, 1, false) catch return null;
+        const col = rgb(s.theme.highlight_color);
+        raster.clearImage(img, raster.Color.rgb(col.r, col.g, col.b));
+        s.highlight = img;
+        return img;
     }
 
     /// The menu text or title texture rendered at w x h.
@@ -143,7 +162,9 @@ const Loader = struct {
 };
 
 /// The WindowMaker domain's look.
-fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) !Theme {
+const Look = struct { theme: Theme, menu_style: toolkit.defaults.MenuStyle };
+
+fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) !Look {
     const user = try toolkit.xdg_paths.userDefaultsPath(gpa, env, home, "WindowMaker");
     defer gpa.free(user);
     const global = try toolkit.xdg_paths.globalDefaultsPath(gpa, env, conf, "WindowMaker");
@@ -169,5 +190,8 @@ fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, 
     const pp = if (d.dictionary) |dict| dict.getStr("PixmapPath") else null;
     const paths = toolkit.tools.common.pixmapSearchPath(&ctx, pp) catch "";
     var loader: Loader = .{ .io = io, .env = env, .home = home, .paths = paths };
-    return Theme.fromDefaults(gpa, &d, .{ .ctx = &loader, .load = Loader.load });
+    return .{
+        .theme = try Theme.fromDefaults(gpa, &d, .{ .ctx = &loader, .load = Loader.load }),
+        .menu_style = d.enumeration("MenuStyle", toolkit.defaults.MenuStyle),
+    };
 }
