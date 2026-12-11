@@ -23,7 +23,7 @@ const raster = toolkit.raster;
 const gpa = std.heap.c_allocator;
 const log = std.log.scoped(.display);
 
-pub const Mods = struct { shift: bool = false, ctrl: bool = false, alt: bool = false };
+pub const Mods = toolkit.widgets.Mods;
 
 pub const Input = union(enum) {
     motion: struct { x: i32, y: i32 },

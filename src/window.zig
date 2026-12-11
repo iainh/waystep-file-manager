@@ -13,6 +13,7 @@ const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
 const wings = toolkit.wings;
+const widgets = toolkit.widgets;
 const raster = toolkit.raster;
 const font = toolkit.font;
 const display = @import("display.zig");
@@ -36,7 +37,7 @@ const Rgb = wings.Rgb;
 
 /// The well's colour: NeXT's light gray, a step lighter than the window.
 const paper: Rgb = .{ .r = 0xcd, .g = 0xc9, .b = 0xcd };
-const scroller_w = 18;
+const scroller_w = widgets.scroller_width;
 const margin = 6;
 const drag_threshold = 4;
 const double_click_ms = 400;
@@ -600,7 +601,7 @@ pub const FolderWindow = struct {
         if (g.header) |h| w.paintHeader(frame, h);
         wings.drawRelief(cv, g.well.x, g.well.y, g.well.w, g.well.h, .sunken);
         const vp = g.viewport;
-        paintScroller(cv, g.vbar, true, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true));
+        widgets.paintScroller(cv, g.vbar, true, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true));
         w.paintStatus(frame, g);
         if (w.rename) |*r| {
             const fr = w.renameRect(g);
@@ -833,7 +834,7 @@ pub const FolderWindow = struct {
         var fb: [256]u8 = undefined;
         const tcv = cv.clipped(tx, st.y, g.hbar.x - 6, st.y + st.h);
         wings.drawString(tcv, sf, wings.black, tx, st.y + @divTrunc(st.h - fh, 2), menu.fit(sf, text, g.hbar.x - 6 - tx, &fb));
-        paintScroller(cv, g.hbar, false, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false));
+        widgets.paintScroller(cv, g.hbar, false, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false));
     }
 
     /// The rename field, over the name, in window coordinates.
@@ -851,64 +852,6 @@ pub const FolderWindow = struct {
     }
 
     // ---- scrollers ----
-
-    const ScrollerParts = struct { trough: Rect, knob: ?Rect, less: Rect, more: Rect };
-
-    /// A WINGs scroller's parts: the trough, the knob (none when all is
-    /// shown) and the two arrows at the end, as WINGs puts them.
-    fn scrollerParts(r: Rect, vertical: bool, pos: i32, visible: i32, total: i32) ScrollerParts {
-        const a = scroller_w - 2;
-        var p: ScrollerParts = undefined;
-        if (vertical) {
-            p.trough = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h - 2 * a };
-            p.less = .{ .x = r.x + 1, .y = r.y + r.h - 2 * a, .w = r.w - 2, .h = a };
-            p.more = .{ .x = r.x + 1, .y = r.y + r.h - a, .w = r.w - 2, .h = a };
-        } else {
-            p.trough = .{ .x = r.x, .y = r.y, .w = r.w - 2 * a, .h = r.h };
-            p.less = .{ .x = r.x + r.w - 2 * a, .y = r.y + 1, .w = a, .h = r.h - 2 };
-            p.more = .{ .x = r.x + r.w - a, .y = r.y + 1, .w = a, .h = r.h - 2 };
-        }
-        p.knob = null;
-        if (total > visible and visible > 0) {
-            const len = (if (vertical) p.trough.h else p.trough.w) - 2;
-            const kl = @max(a, @divTrunc(len * visible, total));
-            const span = len - kl;
-            const off = @divTrunc(span * std.math.clamp(pos, 0, total - visible), total - visible);
-            p.knob = if (vertical)
-                .{ .x = r.x + 1, .y = p.trough.y + 1 + off, .w = r.w - 2, .h = kl }
-            else
-                .{ .x = p.trough.x + 1 + off, .y = r.y + 1, .w = kl, .h = r.h - 2 };
-        }
-        return p;
-    }
-
-    fn paintScroller(cv: font.Canvas, r: Rect, vertical: bool, pos: i32, visible: i32, total: i32) void {
-        const p = scrollerParts(r, vertical, pos, visible, total);
-        wings.fill(cv, r.x, r.y, r.w, r.h, wings.dark_gray);
-        if (p.knob) |k| {
-            wings.fill(cv, k.x, k.y, k.w, k.h, wings.gray);
-            wings.drawRelief(cv, k.x, k.y, k.w, k.h, .raised);
-            const dx = k.x + @divTrunc(k.w, 2) - 3;
-            const dy = k.y + @divTrunc(k.h, 2) - 3;
-            wings.drawRelief(cv, dx, dy, 6, 6, .sunken);
-        }
-        inline for (.{ p.less, p.more }, .{ true, false }) |ar, less| {
-            wings.fill(cv, ar.x, ar.y, ar.w, ar.h, wings.gray);
-            wings.drawRelief(cv, ar.x, ar.y, ar.w, ar.h, .raised);
-            const cx = ar.x + @divTrunc(ar.w, 2);
-            const cy = ar.y + @divTrunc(ar.h, 2);
-            var i: i32 = 0;
-            while (i < 4) : (i += 1) {
-                if (vertical) {
-                    const y = if (less) cy - 2 + i else cy + 1 - i;
-                    wings.fill(cv, cx - i, y, 2 * i + 1, 1, if (p.knob != null) wings.black else wings.dark_gray);
-                } else {
-                    const x = if (less) cx - 2 + i else cx + 1 - i;
-                    wings.fill(cv, x, cy - i, 1, 2 * i + 1, if (p.knob != null) wings.black else wings.dark_gray);
-                }
-            }
-        }
-    }
 
     /// The scroller's values for one axis: where, how much shows, how much
     /// there is, all counted from the content's top or left.
@@ -931,7 +874,7 @@ pub const FolderWindow = struct {
     /// is dragged.
     fn pressScroller(w: *FolderWindow, r: Rect, vertical: bool, x: i32, y: i32) void {
         const v = w.axis(vertical);
-        const p = scrollerParts(r, vertical, v[0], v[1], v[2]);
+        const p = widgets.scrollerParts(r, vertical, v[0], v[1], v[2]);
         const step = w.metrics().cell_h;
         if (p.less.contains(x, y)) return w.scrollBy(vertical, -step);
         if (p.more.contains(x, y)) return w.scrollBy(vertical, step);
@@ -948,7 +891,7 @@ pub const FolderWindow = struct {
         const g = w.geometry();
         const r = if (sd.vertical) g.vbar else g.hbar;
         const v = w.axis(sd.vertical);
-        const p = scrollerParts(r, sd.vertical, v[0], v[1], v[2]);
+        const p = widgets.scrollerParts(r, sd.vertical, v[0], v[1], v[2]);
         const k = p.knob orelse return;
         const len = (if (sd.vertical) p.trough.h else p.trough.w) - 2;
         const kl = if (sd.vertical) k.h else k.w;
