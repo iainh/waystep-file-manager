@@ -143,6 +143,8 @@ pub const FolderWindow = struct {
     band: ?Band = null,
     scroll_drag: ?ScrollDrag = null,
     column_drag: ?ColumnDrag = null,
+    /// The column title edge last clicked, to tell a double click.
+    last_edge_click: ?struct { index: usize, time: u32 } = null,
     held_arrow: ?HeldArrow = null,
     /// The item a drag would drop into, by entry index, or the window
     /// itself (`drop_here`).
@@ -908,18 +910,23 @@ pub const FolderWindow = struct {
         var x = ox + cols[0].width;
         for (cols[1..]) |col| {
             var buf: [256]u8 = undefined;
-            const text: []const u8 = switch (col.key) {
-                .size => if (e.isDir() or w.folder.disks) "\u{2013}" else folder_mod.formatSize(&buf, e.size),
-                .modified => if (w.folder.disks) "" else folder_mod.formatDate(&buf, e.mtime),
-                .kind => w.kindOf(e),
-                .name => "",
-            };
+            const text = w.columnText(e, col.key, &buf);
             var fb: [256]u8 = undefined;
             const shown = menu.fit(fnt, text, col.width - 12, &fb);
             const tx = if (col.key == .size) x + col.width - 8 - wings.textWidth(fnt, shown) else x + 6;
             wings.drawString(cv, fnt, col_rgb, tx, ty, shown);
             x += col.width;
         }
+    }
+
+    /// What an entry shows in a list column.
+    fn columnText(w: *FolderWindow, e: *const Entry, key: folder_mod.SortKey, buf: []u8) []const u8 {
+        return switch (key) {
+            .name => e.name,
+            .size => if (e.isDir() or w.folder.disks) "\u{2013}" else folder_mod.formatSize(buf, e.size),
+            .modified => if (w.folder.disks) "" else folder_mod.formatDate(buf, e.mtime),
+            .kind => w.kindOf(e),
+        };
     }
 
     /// The entry's kind as people read it: "PNG image", "Folder".
@@ -1076,6 +1083,24 @@ pub const FolderWindow = struct {
         const min = w.minScroll(sd.vertical);
         if (sd.vertical) w.scroll_y = min + pos else w.scroll_x = min + pos;
         w.clampScroll();
+        w.surface.redraw();
+    }
+
+    /// Sizes a list column to show its title and each shown entry's text
+    /// whole.
+    fn fitColumn(w: *FolderWindow, i: usize) void {
+        const fnt = w.app.style.normal();
+        const key: folder_mod.SortKey = @fromBackingInt(@intCast(i));
+        // The title, and the sort order's arrow beside it.
+        var width = wings.textWidth(fnt, column_titles[i]) + @as(i32, if (w.sort.key == key) 26 else 12);
+        // A name follows its icon.
+        const pad = if (key == .name) w.metrics().icon + 16 else 12;
+        for (w.slots.items) |s| {
+            var buf: [256]u8 = undefined;
+            width = @max(width, wings.textWidth(fnt, w.columnText(&w.folder.entries.items[s.entry], key, &buf)) + pad);
+        }
+        w.state.columns[i] = @max(min_column, width);
+        w.layout_dirty = true;
         w.surface.redraw();
     }
 
@@ -1392,7 +1417,7 @@ pub const FolderWindow = struct {
             if (g.vbar) |r| if (r.contains(x, y)) return w.pressScroller(r, true, x, y);
             if (g.hbar) |r| if (r.contains(x, y)) return w.pressScroller(r, false, x, y);
             if (g.path_button.contains(x, y)) return w.openPathMenu(g);
-            if (g.header) |h| if (h.contains(x, y)) return w.pressHeader(h, x, y);
+            if (g.header) |h| if (h.contains(x, y)) return w.pressHeader(h, x, y, time);
         }
         if (!g.viewport.contains(x, y)) return;
         const cp = w.toContent(g, x, y);
@@ -1483,10 +1508,16 @@ pub const FolderWindow = struct {
         w.surface.redraw();
     }
 
-    /// A press on a list column title's edge resizes the column; a click
-    /// on the title sorts by it, or reverses the order.
-    fn pressHeader(w: *FolderWindow, h: Rect, x: i32, y: i32) void {
+    /// A press on a list column title's edge resizes the column, and a
+    /// double click fits it to what it shows; a click on the title sorts
+    /// by it, or reverses the order.
+    fn pressHeader(w: *FolderWindow, h: Rect, x: i32, y: i32, time: u32) void {
         if (w.columnEdge(h, x, y)) |cd| {
+            if (w.last_edge_click) |l| if (l.index == cd.index and time -% l.time < double_click_ms) {
+                w.last_edge_click = null;
+                return w.fitColumn(cd.index);
+            };
+            w.last_edge_click = .{ .index = cd.index, .time = time };
             w.column_drag = cd;
             return;
         }
