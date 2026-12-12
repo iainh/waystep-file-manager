@@ -1154,6 +1154,14 @@ pub const Display = struct {
             }
         }
         if (pressed) {
+            // The compositor dismisses grabbing pop-ups on presses outside
+            // this client; a press on one of its other surfaces is ours to
+            // dismiss them on, before the press acts (and may open another).
+            const on_popup = if (d.pointer_focus) |s| s.popup != null else false;
+            if (!on_popup) for (d.surfaces.items) |s| if (s.popup != null) {
+                s.handler.close(s.handler.ctx);
+                break;
+            };
             d.send(d.pointer_focus, .{ .press = .{ .x = d.pointer_x, .y = d.pointer_y, .button = button, .time = time } });
         } else {
             d.send(d.pointer_focus, .{ .release = .{ .x = d.pointer_x, .y = d.pointer_y, .button = button } });
