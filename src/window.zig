@@ -941,10 +941,7 @@ pub const FolderWindow = struct {
             const y0 = @min(b.y0, b.y1) + oy;
             const bw = @max(b.x0, b.x1) + ox - x0;
             const bh = @max(b.y0, b.y1) + oy - y0;
-            fillIn(frame.canvas(), vp, x0, y0, bw + 1, 1, pal.black);
-            fillIn(frame.canvas(), vp, x0, y0 + bh, bw + 1, 1, pal.black);
-            fillIn(frame.canvas(), vp, x0, y0, 1, bh + 1, pal.black);
-            fillIn(frame.canvas(), vp, x0 + bw, y0, 1, bh + 1, pal.black);
+            ui.look.selectionBand(cv, &pal, .{ .x = x0, .y = y0, .w = bw + 1, .h = bh + 1 });
         }
         if (w.drop_here and w.drop_target == null and w.ghost == null) {
             // A drop would go into this folder: outline the well.
