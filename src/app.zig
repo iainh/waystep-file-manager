@@ -169,7 +169,11 @@ pub const App = struct {
         app.disp.setZoom(fonts.zoom());
         app.style.reloadFonts(fonts.atZoom(app.disp.zoom)) catch return;
         const st = app.style;
-        for (app.windows.items) |w| w.cancelRename();
+        for (app.windows.items) |w| {
+            w.cancelRename();
+            // Cells and names are measured in the font.
+            w.layout_dirty = true;
+        }
         for (app.panels.items) |p| p.ui.theme.setFonts(st.lib, st.config) catch {};
         app.disp.redrawAll();
     }

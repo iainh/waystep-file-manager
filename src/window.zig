@@ -131,6 +131,15 @@ pub const FolderWindow = struct {
     slots: std.ArrayList(Slot) = .empty,
     extent_w: i32 = 0,
     extent_h: i32 = 0,
+    /// How far above or left of the origin moved icons reach.
+    min_x: i32 = 0,
+    min_y: i32 = 0,
+    /// Each slot's icon and name, unselected, worked out when it first
+    /// shows; and the slots found by the area they may cover, so painting
+    /// and hit tests cost the items in view, not the whole folder.
+    rects: std.ArrayList(?ItemRects) = .empty,
+    index: ui.SpatialIndex = .empty,
+    found: std.ArrayList(u32) = .empty,
     layout_dirty: bool = true,
     layout_width: i32 = 0,
     /// Whether the items overflow the well, and so show each scroller.
@@ -245,6 +254,9 @@ pub const FolderWindow = struct {
         if (app.disp.alive(w.surface)) w.surface.destroy();
         w.state.deinit();
         w.slots.deinit(gpa);
+        w.rects.deinit(gpa);
+        w.index.deinit(gpa);
+        w.found.deinit(gpa);
         app.windowClosed(w);
         gpa.destroy(w);
     }
@@ -514,6 +526,7 @@ pub const FolderWindow = struct {
             for (cols) |col| tw += col.width;
             w.extent_w = tw;
             w.extent_h = @as(i32, @intCast(order.items.len)) * m.cell_h;
+            w.indexSlots(vp);
             w.clampScroll();
             return;
         }
@@ -542,7 +555,63 @@ pub const FolderWindow = struct {
         }
         w.extent_w = ew;
         w.extent_h = eh;
+        w.indexSlots(vp);
         w.clampScroll();
+    }
+
+    /// Forgets the slots' rects and indexes where each may reach, laid
+    /// out in `vp`: its cell, and in the icon view the lines its name
+    /// may take below the icon.
+    fn indexSlots(w: *FolderWindow, vp: Rect) void {
+        const m = w.metrics();
+        const fh: i32 = @intCast(w.app.style.normal().height);
+        w.rects.clearRetainingCapacity();
+        w.rects.appendNTimes(gpa, null, w.slots.items.len) catch w.rects.clearRetainingCapacity();
+        w.min_x = 0;
+        w.min_y = 0;
+        w.index.deinit(gpa);
+        w.index = .empty;
+        const bounds = gpa.alloc(Rect, w.slots.items.len) catch return;
+        defer gpa.free(bounds);
+        for (w.slots.items, bounds) |s, *b| {
+            b.* = switch (w.state.view) {
+                .list => .{ .x = 0, .y = s.y, .w = @max(w.extent_w, vp.w), .h = m.cell_h },
+                .icons => .{ .x = s.x, .y = s.y, .w = m.cell_w, .h = @max(m.cell_h, 4 + m.icon + 3 + label_lines * fh + 2) },
+                .mini => .{ .x = s.x, .y = s.y, .w = m.cell_w, .h = m.cell_h },
+            };
+            if (w.state.view != .list) {
+                w.min_x = @min(w.min_x, s.x - margin);
+                w.min_y = @min(w.min_y, s.y - margin);
+            }
+        }
+        w.index = ui.SpatialIndex.build(gpa, bounds, 2 * @max(m.cell_w, 64), 2 * m.cell_h) catch .empty;
+    }
+
+    /// A slot's rects, as `itemRects` gives them for it unselected.
+    fn cachedRects(w: *FolderWindow, slot: usize) ItemRects {
+        if (slot >= w.rects.items.len) return w.itemRects(w.slots.items[slot], false);
+        const r = &w.rects.items[slot];
+        if (r.* == null) r.* = w.itemRects(w.slots.items[slot], false);
+        return r.*.?;
+    }
+
+    /// The slots that may show in `area` (content coordinates), in order
+    /// in `found`: those whose cells meet it, and those whose names, when
+    /// selected and shown whole, may reach into it.
+    fn slotsIn(w: *FolderWindow, area: Rect) []const u32 {
+        w.found.clearRetainingCapacity();
+        // A selected name may run beyond its cell: a mini icon's to the
+        // right, a large icon's down.
+        const m = w.metrics();
+        const fh: i32 = @intCast(w.app.style.normal().height);
+        const left = if (w.state.view == .mini) 3 * m.cell_w else 0;
+        const up = if (w.state.view == .icons) wrap.max_lines * fh else 0;
+        const q: Rect = .{ .x = area.x - left, .y = area.y - up, .w = area.w + left, .h = area.h + up };
+        if (w.index.rects.len != w.slots.items.len) {
+            // Not indexed (out of memory): every slot.
+            for (0..w.slots.items.len) |i| w.found.append(gpa, @intCast(i)) catch break;
+        } else w.index.query(gpa, q, &w.found) catch {};
+        return w.found.items;
     }
 
     /// The cells of the icon views, as wide as the window last laid out.
@@ -686,15 +755,17 @@ pub const FolderWindow = struct {
 
     /// The item at content point (x, y): the topmost, as drawn last, the
     /// selected ones above the rest.
-    fn hitAt(w: *const FolderWindow, x: i32, y: i32) ?Hit {
+    fn hitAt(w: *FolderWindow, x: i32, y: i32) ?Hit {
+        const near = w.slotsIn(.{ .x = x, .y = y, .w = 1, .h = 1 });
         for ([_]bool{ true, false }) |selected_pass| {
-            var i = w.slots.items.len;
-            while (i > 0) {
-                i -= 1;
+            var k = near.len;
+            while (k > 0) {
+                k -= 1;
+                const i: usize = near[k];
                 const s = w.slots.items[i];
                 const e = &w.folder.entries.items[s.entry];
                 if (e.selected != selected_pass) continue;
-                const r = w.itemRects(s, e.selected);
+                const r = if (e.selected) w.itemRects(s, true) else w.cachedRects(i);
                 if (w.state.view == .list) {
                     if (r.row.contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = r.label.contains(.{ .x = x, .y = y }) };
                     continue;
@@ -764,10 +835,7 @@ pub const FolderWindow = struct {
     /// How far above or left of the origin moved icons reach, so they
     /// can be scrolled to. The list's rows start at the origin.
     fn minScroll(w: *const FolderWindow, vertical: bool) i32 {
-        var v: i32 = 0;
-        if (w.state.view == .list) return v;
-        for (w.slots.items) |s| v = @min(v, (if (vertical) s.y else s.x) - margin);
-        return v;
+        return if (vertical) w.min_y else w.min_x;
     }
 
     /// The image an entry shows: its thumbnail when it is a picture shown
@@ -800,13 +868,15 @@ pub const FolderWindow = struct {
         const m = w.metrics();
         const px: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(m.icon)) * frame.scale));
         const cols = w.columns(vp.w);
+        const in_view = w.slotsIn(.{ .x = w.scroll_x, .y = w.scroll_y, .w = vp.w, .h = vp.h });
         // Selected icons last, so their whole names lie over their neighbours.
-        for ([_]bool{ false, true }) |selected_pass| for (w.slots.items) |s| {
+        for ([_]bool{ false, true }) |selected_pass| for (in_view) |si| {
+            const s = w.slots.items[si];
             const e = &w.folder.entries.items[s.entry];
             if (e.selected != selected_pass) continue;
             // A name being renamed shows in its field, on one line.
             const renaming = if (w.rename) |rn| std.mem.eql(u8, rn.name, e.name) else false;
-            const r = w.itemRects(s, e.selected and !renaming);
+            const r = if (e.selected and !renaming) w.itemRects(s, true) else w.cachedRects(si);
             // Skip what is out of sight (a selected name may be wider).
             const reach = if (w.state.view == .list) 0 else m.cell_w;
             if (s.x + ox + r.row.w + reach < vp.x or s.x + ox - reach > vp.x + vp.w) continue;
@@ -998,8 +1068,7 @@ pub const FolderWindow = struct {
         const sf = app.style.small_font;
         const fh: i32 = @intCast(sf.height);
         var buf: [200]u8 = undefined;
-        var n: usize = 0;
-        for (w.slots.items) |_| n += 1;
+        const n = w.slots.items.len;
         const sel = w.folder.selectedCount();
         const noun = if (w.folder.disks) "disk" else "item";
         var text: []const u8 = if (sel > 0)
@@ -1177,14 +1246,16 @@ pub const FolderWindow = struct {
         const y0 = @min(b.y0, b.y1);
         const x1 = @max(b.x0, b.x1);
         const y1 = @max(b.y0, b.y1);
-        for (w.slots.items) |s| {
-            const e = &w.folder.entries.items[s.entry];
-            const r = w.itemRects(s, false);
+        for (w.slots.items) |s| w.folder.entries.items[s.entry].selected = b.base[s.entry];
+        // Only the items whose cells the band meets can be in it.
+        for (w.slotsIn(.{ .x = x0, .y = y0, .w = x1 - x0 + 1, .h = y1 - y0 + 1 })) |i| {
+            const s = w.slots.items[i];
+            const r = w.cachedRects(i);
             const hit = if (w.state.view == .list)
                 r.row.y + r.row.h > y0 and r.row.y < y1 and x0 < r.label.x + r.label.w
             else
                 intersects(r.icon, x0, y0, x1, y1) or intersects(r.label, x0, y0, x1, y1);
-            e.selected = b.base[s.entry] or hit;
+            if (hit) w.folder.entries.items[s.entry].selected = true;
         }
         w.surface.redraw();
     }
