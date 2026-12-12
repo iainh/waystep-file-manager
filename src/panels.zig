@@ -11,12 +11,13 @@
 const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
-const wings = toolkit.wings;
+const ui = toolkit.ui;
+const pal = ui.Palette.default;
 const raster = toolkit.raster;
 const display = @import("display.zig");
-const ui_mod = @import("ui.zig");
-const Ui = ui_mod.Ui;
-const Rect = ui_mod.Rect;
+const Id = ui.Id;
+const Ui = ui.Context;
+const Rect = ui.Rect;
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const ops = @import("ops.zig");
@@ -106,7 +107,10 @@ pub const Panel = struct {
         const p = gpa.create(Panel) catch return null;
         p.* = .{
             .app = app,
-            .ui = Ui.shared(app.style.scr, app.style.big_font, app.style.small_font),
+            .ui = Ui.init(gpa, app.style.lib, app.style.config) catch {
+                gpa.destroy(p);
+                return null;
+            },
             .data = data,
             .width = width,
             .height = height,
@@ -154,6 +158,7 @@ pub const Panel = struct {
             },
             .job => |j| j.job.destroy(),
         }
+        p.ui.deinit();
         gpa.destroy(p);
         app.maybeQuit();
     }
@@ -181,48 +186,45 @@ pub const Panel = struct {
 
     fn input(ctx: *anyopaque, ev: display.Input) void {
         const p: *Panel = @ptrCast(@alignCast(ctx));
-        const ui = &p.ui;
-        const e: ui_mod.Event = switch (ev) {
+        const u = &p.ui;
+        const e: ui.Event = switch (ev) {
             .motion => |m| blk: {
-                ui.mx = m.x;
-                ui.my = m.y;
+                u.pointer = .{ .x = m.x, .y = m.y };
                 break :blk .motion;
             },
             .press => |m| blk: {
-                ui.mx = m.x;
-                ui.my = m.y;
+                u.pointer = .{ .x = m.x, .y = m.y };
                 break :blk .{ .press = .{ .button = m.button, .time = m.time } };
             },
             .release => |m| blk: {
-                ui.mx = m.x;
-                ui.my = m.y;
+                u.pointer = .{ .x = m.x, .y = m.y };
                 break :blk .{ .release = m.button };
             },
             .scroll => |m| .{ .scroll = m.steps },
             .key => |k| blk: {
                 if (p.key(k.sym)) return;
-                break :blk .{ .key = .{ .sym = k.sym, .mods = k.mods, .utf8 = k.utf8 } };
+                break :blk .{ .key = .{ .key = .fromKeysym(k.sym, k.utf8), .mods = k.mods } };
             },
             else => return,
         };
-        ui.begin(e, null);
-        p.build();
-        ui.end();
-        if (ui.changed or e != .motion) {
-            ui.changed = false;
+        u.begin(e, null);
+        p.build() catch |err| std.log.err("handling input: {t}", .{err});
+        u.end();
+        if (u.changed or e != .motion) {
+            u.changed = false;
             if (p.surface) |s| s.redraw();
         }
     }
 
-    fn paint(ctx: *anyopaque, frame: *display.Frame) void {
+    fn paint(ctx: *anyopaque, paint_: *ui.Paint) void {
         const p: *Panel = @ptrCast(@alignCast(ctx));
-        p.width = frame.width;
-        p.height = frame.height;
-        wings.fill(frame.cv, 0, 0, frame.width, frame.height, wings.gray);
-        p.ui.begin(.none, frame);
-        p.build();
+        p.width = @intCast(paint_.width);
+        p.height = @intCast(paint_.height);
+        paint_.canvas().fill(.{ .w = p.width, .h = p.height }, pal.gray);
+        p.ui.begin(.none, paint_.surface());
+        p.build() catch |err| std.log.err("drawing a panel: {t}", .{err});
         p.ui.end();
-        _ = p.ui.overlay(frame);
+        if (p.ui.overlay(paint_.surface())) |r| paint_.flush(r);
     }
 
     /// Return chooses the default button, Escape the cancelling one.
@@ -240,11 +242,11 @@ pub const Panel = struct {
         return true;
     }
 
-    fn build(p: *Panel) void {
+    fn build(p: *Panel) !void {
         if (p.closing) return;
         switch (p.data) {
             .alert => p.buildAlert(),
-            .info => p.buildInfo(),
+            .info => try p.buildInfo(),
             .job => p.buildJob(),
         }
     }
@@ -267,48 +269,48 @@ pub const Panel = struct {
     }
 
     fn buildAlert(p: *Panel) void {
-        const ui = &p.ui;
+        const u = &p.ui;
         const a = &p.data.alert;
         const W = p.width;
-        if (p.alertIcon()) |img| ui.image(img, .{ .x = 16, .y = 14, .w = 48, .h = 48 });
-        ui.label(.{ .x = 76, .y = 22, .w = W - 92, .h = 32 }, a.title, .{ .font = p.app.style.big_font });
+        if (p.alertIcon()) |img| u.image(img, .{ .x = 16, .y = 14, .w = 48, .h = 48 });
+        u.label(.{ .x = 76, .y = 22, .w = W - 92, .h = 32 }, a.title, .{ .font = p.app.style.big_font });
         // NeXT's alert panels rule off the title.
-        if (ui.painting) {
-            wings.fill(ui.cv(), 0, 70, W, 1, wings.dark_gray);
-            wings.fill(ui.cv(), 0, 71, W, 1, wings.white);
+        if (u.painting()) {
+            u.canvas().fill(.{ .x = 0, .y = 70, .w = W, .h = 1 }, pal.dark_gray);
+            u.canvas().fill(.{ .x = 0, .y = 71, .w = W, .h = 1 }, pal.white);
         }
         const f = p.app.style.normal();
-        const th = wings.textHeight(f, a.message, W - 32, true);
-        ui.label(.{ .x = 16, .y = 84, .w = W - 32, .h = th }, a.message, .{ .wrap = true });
+        const th = ui.textHeight(f, a.message, W - 32, true);
+        u.label(.{ .x = 16, .y = 84, .w = W - 32, .h = th }, a.message, .{ .wrap = true });
         var x = W - 16;
         var i = a.buttons.items.len;
         while (i > 0) {
             i -= 1;
             const label = a.buttons.items[i];
-            const bw = @max(80, wings.textWidth(f, label) + 24);
+            const bw = @max(80, ui.textWidth(f, label) + 24);
             x -= bw;
-            if (ui.button(Ui.id("alert", i), .{ .x = x, .y = p.height - 40, .w = bw, .h = 26 }, label, true)) p.chooseAlert(i);
+            if (u.button(Id.of("alert", i), .{ .x = x, .y = p.height - 40, .w = bw, .h = 26 }, label, .{})) p.chooseAlert(i);
             x -= 10;
         }
     }
 
     // ---- Get Info ----
 
-    fn buildInfo(p: *Panel) void {
-        const ui = &p.ui;
+    fn buildInfo(p: *Panel) !void {
+        const u = &p.ui;
         const app = p.app;
         const in = &p.data.info;
         const W = p.width;
         const f = app.style.normal();
         const bf = app.style.bold();
         const fh: i32 = @intCast(f.height);
-        ui.image(in.icon, .{ .x = 16, .y = 14, .w = 48, .h = 48 });
+        u.image(in.icon, .{ .x = 16, .y = 14, .w = 48, .h = 48 });
         const name = std.fs.path.basename(in.path);
-        ui.label(.{ .x = 76, .y = 14, .w = W - 92, .h = 26 }, if (name.len == 0) "/" else name, .{ .font = app.style.big_font });
-        ui.label(.{ .x = 76, .y = 42, .w = W - 92, .h = fh + 2 }, p.kind(), .{ .color = wings.dark_gray });
-        if (ui.painting) {
-            wings.fill(ui.cv(), 0, 72, W, 1, wings.dark_gray);
-            wings.fill(ui.cv(), 0, 73, W, 1, wings.white);
+        u.label(.{ .x = 76, .y = 14, .w = W - 92, .h = 26 }, if (name.len == 0) "/" else name, .{ .font = app.style.big_font });
+        u.label(.{ .x = 76, .y = 42, .w = W - 92, .h = fh + 2 }, p.kind(), .{ .color = pal.dark_gray });
+        if (u.painting()) {
+            u.canvas().fill(.{ .x = 0, .y = 72, .w = W, .h = 1 }, pal.dark_gray);
+            u.canvas().fill(.{ .x = 0, .y = 73, .w = W, .h = 1 }, pal.white);
         }
         var y: i32 = 84;
         const lx = 16;
@@ -317,13 +319,13 @@ pub const Panel = struct {
         const vw = W - vx - 16;
         const Row = struct {
             fn row(pp: *Panel, yy: *i32, label: []const u8, value: []const u8) void {
-                const u = &pp.ui;
+                const pu = &pp.ui;
                 const fnt = pp.app.style.bold();
                 const h: i32 = @as(i32, @intCast(fnt.height)) + 6;
-                u.label(.{ .x = lx, .y = yy.*, .w = lw, .h = h }, label, .{ .font = fnt, .alignment = .right });
+                pu.label(.{ .x = lx, .y = yy.*, .w = lw, .h = h }, label, .{ .font = fnt, .alignment = .right });
                 const vwid = pp.width - (lx + lw + 8) - 16;
                 var buf: [256]u8 = undefined;
-                u.label(.{ .x = lx + lw + 8, .y = yy.*, .w = vwid, .h = h }, ui_mod.fit(pp.app.style.normal(), value, vwid, &buf), .{});
+                pu.label(.{ .x = lx + lw + 8, .y = yy.*, .w = vwid, .h = h }, ui.fit(pp.app.style.normal(), value, vwid, &buf), .{});
                 yy.* += h;
             }
         };
@@ -361,30 +363,30 @@ pub const Panel = struct {
         // Permissions, as switches.
         y += 6;
         const box_h = 3 * (fh + 8) + fh + 20;
-        ui.frameBox(.{ .x = 12, .y = y, .w = W - 24, .h = box_h }, "Permissions");
+        u.frameBox(.{ .x = 12, .y = y, .w = W - 24, .h = box_h }, "Permissions");
         const who = [_][]const u8{ "Owner", "Group", "Others" };
         const what = [_][]const u8{ "Read", "Write", "Run" };
         const cw = @divTrunc(W - 24 - 90, 3);
         var changed = false;
         for (who, 0..) |wname, r| {
             const ry = y + fh + 8 + @as(i32, @intCast(r)) * (fh + 8);
-            ui.label(.{ .x = 22, .y = ry, .w = 70, .h = fh + 4 }, wname, .{});
+            u.label(.{ .x = 22, .y = ry, .w = 70, .h = fh + 4 }, wname, .{});
             for (what, 0..) |label, k| {
                 const i = r * 3 + k;
                 const label2 = if (k == 2 and is_dir) "Enter" else label;
-                if (ui.checkBox(Ui.id("perm", i), .{ .x = 96 + @as(i32, @intCast(k)) * cw, .y = ry, .w = cw - 4, .h = fh + 4 }, label2, &in.perms[i])) changed = true;
+                if (u.checkBox(Id.of("perm", i), .{ .x = 96 + @as(i32, @intCast(k)) * cw, .y = ry, .w = cw - 4, .h = fh + 4 }, label2, &in.perms[i])) changed = true;
             }
         }
         if (changed) p.applyPerms();
         y += box_h + 10;
         if (in.app_names.len > 0) {
-            ui.label(.{ .x = lx, .y = y, .w = lw, .h = 24 }, "Opens with:", .{ .font = app.style.bold(), .alignment = .right });
-            if (ui.popUp(Ui.id("opens", 0), .{ .x = vx, .y = y, .w = W - vx - 16, .h = 24 }, in.app_names, &in.app_choice, true)) {
+            u.label(.{ .x = lx, .y = y, .w = lw, .h = 24 }, "Opens with:", .{ .font = app.style.bold(), .alignment = .right });
+            if (try u.popUp(Id.of("opens", 0), .{ .x = vx, .y = y, .w = W - vx - 16, .h = 24 }, &in.app_choice, .{ .items = in.app_names })) {
                 app.apps.setDefault(in.mime, in.app_ids[in.app_choice]);
             }
             y += 32;
         }
-        if (ui.button(Ui.id("open", 0), .{ .x = W - 96, .y = p.height - 40, .w = 80, .h = 26 }, "Open", true)) {
+        if (u.button(Id.of("open", 0), .{ .x = W - 96, .y = p.height - 40, .w = 80, .h = 26 }, "Open", .{})) {
             app.openPath(in.path);
         }
     }
@@ -414,7 +416,7 @@ pub const Panel = struct {
     // ---- jobs ----
 
     fn buildJob(p: *Panel) void {
-        const ui = &p.ui;
+        const u = &p.ui;
         const app = p.app;
         const jp = &p.data.job;
         const j = jp.job;
@@ -440,8 +442,8 @@ pub const Panel = struct {
             .delete, .empty_trash => "edit-delete",
             else => "system-file-manager",
         };
-        if (app.icons.get(icon_name, 96) orelse app.icons.get("folder", 96)) |img| ui.image(img, .{ .x = 16, .y = 14, .w = 48, .h = 48 });
-        ui.label(.{ .x = 76, .y = 14, .w = W - 92, .h = 26 }, j.title(), .{ .font = app.style.big_font });
+        if (app.icons.get(icon_name, 96) orelse app.icons.get("folder", 96)) |img| u.image(img, .{ .x = 16, .y = 14, .w = 48, .h = 48 });
+        u.label(.{ .x = 76, .y = 14, .w = W - 92, .h = 26 }, j.title(), .{ .font = app.style.big_font });
         if (phase == .asking) {
             var mb: [600]u8 = undefined;
             const name = std.fs.path.basename(con_buf[0..con_len]);
@@ -454,17 +456,17 @@ pub const Panel = struct {
                     else => "copied",
                 },
             }) catch "";
-            const th = wings.textHeight(f, msg, W - 92, true);
-            ui.label(.{ .x = 76, .y = 44, .w = W - 92, .h = th }, msg, .{ .wrap = true });
-            _ = ui.checkBox(Ui.id("all", 0), .{ .x = 76, .y = p.height - 70, .w = 200, .h = fh + 4 }, "Do this for all", &jp.for_all);
+            const th = ui.textHeight(f, msg, W - 92, true);
+            u.label(.{ .x = 76, .y = 44, .w = W - 92, .h = th }, msg, .{ .wrap = true });
+            _ = u.checkBox(Id.of("all", 0), .{ .x = 76, .y = p.height - 70, .w = 200, .h = fh + 4 }, "Do this for all", &jp.for_all);
             const choices = [_]struct { []const u8, ops.Answer }{ .{ "Stop", .stop }, .{ "Skip", .skip }, .{ "Keep Both", .keep_both }, .{ "Replace", .replace } };
             var x = W - 16;
             var i = choices.len;
             while (i > 0) {
                 i -= 1;
-                const bw = @max(76, wings.textWidth(f, choices[i][0]) + 20);
+                const bw = @max(76, ui.textWidth(f, choices[i][0]) + 20);
                 x -= bw;
-                if (ui.button(Ui.id("answer", i), .{ .x = x, .y = p.height - 40, .w = bw, .h = 26 }, choices[i][0], true)) {
+                if (u.button(Id.of("answer", i), .{ .x = x, .y = p.height - 40, .w = bw, .h = 26 }, choices[i][0], .{})) {
                     j.reply(choices[i][1], jp.for_all);
                     if (p.surface) |s| s.redraw();
                 }
@@ -473,20 +475,20 @@ pub const Panel = struct {
             return;
         }
         var nb: [256]u8 = undefined;
-        const what = if (phase == .counting) "Preparing\u{2026}" else ui_mod.fit(f, cur_buf[0..cur_len], W - 92, &nb);
-        ui.label(.{ .x = 76, .y = 44, .w = W - 92, .h = fh + 4 }, what, .{});
+        const what = if (phase == .counting) "Preparing\u{2026}" else ui.fit(f, cur_buf[0..cur_len], W - 92, &nb);
+        u.label(.{ .x = 76, .y = 44, .w = W - 92, .h = fh + 4 }, what, .{});
         // The bar: bytes when the job moves data, else items.
         const by_bytes = total_b > 0;
         const frac: f64 = if (by_bytes)
             @as(f64, @floatFromInt(done_b)) / @as(f64, @floatFromInt(total_b))
         else if (total_f > 0) @as(f64, @floatFromInt(done_f)) / @as(f64, @floatFromInt(total_f)) else 0;
         const bar: Rect = .{ .x = 16, .y = 74, .w = W - 32, .h = 16 };
-        if (ui.painting) {
-            const cv = ui.cv();
-            wings.fill(cv, bar.x, bar.y, bar.w, bar.h, wings.white);
+        if (u.painting()) {
+            const cv = u.canvas();
+            cv.fill(.{ .x = bar.x, .y = bar.y, .w = bar.w, .h = bar.h }, pal.white);
             const fw: i32 = @intFromFloat(@as(f64, @floatFromInt(bar.w - 4)) * std.math.clamp(frac, 0, 1));
-            wings.gradient(cv, bar.x + 2, bar.y + 2, fw, bar.h - 4, wings.accent_top, wings.accent_bottom, false);
-            wings.well(cv, bar.x, bar.y, bar.w, bar.h, false);
+            cv.gradient(.{ .x = bar.x + 2, .y = bar.y + 2, .w = fw, .h = bar.h - 4 }, pal.accent_top, pal.accent_bottom, .vertical);
+            ui.look.well(cv, &pal, .{ .x = bar.x, .y = bar.y, .w = bar.w, .h = bar.h }, false);
         }
         var sb: [128]u8 = undefined;
         var s1: [32]u8 = undefined;
@@ -497,8 +499,8 @@ pub const Panel = struct {
             std.fmt.bufPrint(&sb, "{s} of {s}", .{ folder_mod.formatSize(&s1, done_b), folder_mod.formatSize(&s2, total_b) }) catch ""
         else
             std.fmt.bufPrint(&sb, "{d} of {d} items", .{ done_f, total_f }) catch "";
-        ui.label(.{ .x = 16, .y = 96, .w = W - 140, .h = fh + 4 }, status, .{ .font = app.style.small_font, .color = wings.dark_gray });
-        if (ui.button(Ui.id("stop", 0), .{ .x = W - 96, .y = p.height - 40, .w = 80, .h = 26 }, "Stop", true)) j.cancel();
+        u.label(.{ .x = 16, .y = 96, .w = W - 140, .h = fh + 4 }, status, .{ .font = app.style.small_font, .color = pal.dark_gray });
+        if (u.button(Id.of("stop", 0), .{ .x = W - 96, .y = p.height - 40, .w = 80, .h = 26 }, "Stop", .{})) j.cancel();
     }
 };
 
@@ -518,7 +520,7 @@ pub fn alert(app: *App, title: []const u8, message: []const u8, buttons: []const
     }
     const f = app.style.normal();
     const width: i32 = 420;
-    const height = 84 + wings.textHeight(f, message, width - 32, true) + 62;
+    const height = 84 + ui.textHeight(f, message, width - 32, true) + 62;
     const p = Panel.create(app, .{ .alert = a }, width, height) orelse return;
     p.show(title);
 }

@@ -6,7 +6,7 @@
 const std = @import("std");
 const toolkit = @import("toolkit");
 const build_options = @import("build_options");
-const wings = toolkit.wings;
+const ui = toolkit.ui;
 const font = toolkit.font;
 const raster = toolkit.raster;
 const proplist = toolkit.proplist;
@@ -14,16 +14,19 @@ const Theme = toolkit.theme.Theme;
 
 const gpa = std.heap.c_allocator;
 
-pub const Rgb = wings.Rgb;
+pub const Rgb = ui.Color;
 
 pub const Style = struct {
     lib: *font.Library,
-    scr: wings.Screen,
-    small_font: *font.WMFont,
-    big_font: *font.WMFont,
+    fonts: ui.Fonts,
+    /// The font configuration the fonts were made from, for the panels'
+    /// own themes.
+    config: ui.FontConfig,
+    small_font: *ui.Font,
+    big_font: *ui.Font,
     theme: Theme,
-    menu_title_font: *font.WMFont,
-    menu_font: *font.WMFont,
+    menu_title_font: *ui.Font,
+    menu_font: *ui.Font,
     /// MenuStyle: whether menus show one texture behind all their entries
     /// (flat, single texture) instead of one per entry.
     menu_one_texture: bool,
@@ -35,16 +38,16 @@ pub const Style = struct {
     textures: std.ArrayList(struct { w: u32, h: u32, title: bool, img: *raster.Image }) = .empty,
     /// Fonts replaced by a change to the desktop's font, kept for the
     /// panels and fields still drawing with them.
-    retired: std.ArrayList(*font.WMFont) = .empty,
+    retired: std.ArrayList(*ui.Font) = .empty,
 
     /// The desktop's font as it is now.
-    pub fn desktopFont(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) wings.FontConfig {
+    pub fn desktopFont(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) ui.FontConfig {
         return fontConfig(io, env, home, confDir(env));
     }
 
     /// `cfg` is the font to lay out in: the desktop's at the display's
-    /// zoom (`wings.FontConfig.atZoom`).
-    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, cfg: wings.FontConfig) !*Style {
+    /// zoom (`ui.FontConfig.atZoom`).
+    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, cfg: ui.FontConfig) !*Style {
         toolkit.proplist.setCaseSensitive(false);
         const s = try gpa.create(Style);
         s.* = undefined;
@@ -56,38 +59,41 @@ pub const Style = struct {
         const look = loadTheme(io, env, home, conf) catch Look{ .theme = try Theme.initDefaults(gpa), .menu_style = .flat };
         s.theme = look.theme;
         s.menu_one_texture = look.menu_style != .normal;
-        s.menu_title_font = (s.lib.createFont(s.theme.menu_title_font) catch null) orelse s.scr.bold_font.retain();
-        s.menu_font = (s.lib.createFont(s.theme.menu_text_font) catch null) orelse s.scr.normal_font.retain();
+        s.menu_title_font = (s.lib.createFont(s.theme.menu_title_font) catch null) orelse s.fonts.bold.retain();
+        s.menu_font = (s.lib.createFont(s.theme.menu_text_font) catch null) orelse s.fonts.normal.retain();
         s.textures = .empty;
         s.highlight = null;
         return s;
     }
 
     /// The system fonts, and small and big ones beside them.
-    fn makeFonts(s: *Style, cfg: wings.FontConfig) !void {
-        s.scr = try wings.Screen.init(s.lib, cfg);
-        s.small_font = s.scr.systemFontOfSize(@max(9, cfg.default_font_size - 2)) catch s.scr.normal_font.retain();
-        s.big_font = s.scr.boldSystemFontOfSize(cfg.default_font_size + 4) catch s.scr.bold_font.retain();
+    fn makeFonts(s: *Style, cfg: ui.FontConfig) !void {
+        s.fonts = try ui.Fonts.init(s.lib, cfg);
+        s.config = cfg;
+        s.small_font = s.fonts.ofSize(@max(9, cfg.default_font_size - 2)) catch s.fonts.normal.retain();
+        s.big_font = s.fonts.boldOfSize(cfg.default_font_size + 4) catch s.fonts.bold.retain();
     }
 
     /// Changes to `cfg`'s fonts; the old ones stay valid.
-    pub fn reloadFonts(s: *Style, cfg: wings.FontConfig) !void {
+    pub fn reloadFonts(s: *Style, cfg: ui.FontConfig) !void {
         try s.retired.ensureUnusedCapacity(gpa, 4);
-        const old = .{ s.scr.normal_font, s.scr.bold_font, s.small_font, s.big_font };
-        const old_scr = s.scr;
+        const old = .{ s.fonts.normal, s.fonts.bold, s.small_font, s.big_font };
+        const old_fonts = s.fonts;
+        const old_config = s.config;
         s.makeFonts(cfg) catch |e| {
-            s.scr = old_scr;
+            s.fonts = old_fonts;
+            s.config = old_config;
             return e;
         };
         inline for (old) |f| s.retired.appendAssumeCapacity(f);
     }
 
-    pub fn normal(s: *const Style) *font.WMFont {
-        return s.scr.normal_font;
+    pub fn normal(s: *const Style) *ui.Font {
+        return s.fonts.normal;
     }
 
-    pub fn bold(s: *const Style) *font.WMFont {
-        return s.scr.bold_font;
+    pub fn bold(s: *const Style) *ui.Font {
+        return s.fonts.bold;
     }
 
     /// The highlight colour as a 1x1 picture.
@@ -155,9 +161,9 @@ fn readKey(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, co
 /// The desktop's font from GTK's settings, as GTK and Qt programs draw
 /// with; else WINGs' SystemFont, BoldSystemFont and DefaultFontSize from
 /// WMGLOBAL.
-fn fontConfig(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) wings.FontConfig {
+fn fontConfig(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) ui.FontConfig {
     if (toolkit.gtk_settings.fontConfig(gpa, io, env, home)) |g| return g;
-    var cfg: wings.FontConfig = .{};
+    var cfg: ui.FontConfig = .{};
     if (readKey(io, env, home, conf, "WMGLOBAL", "SystemFont")) |v| {
         defer v.release();
         if (v.getString()) |s| cfg.system_font = gpa.dupe(u8, s) catch cfg.system_font;

@@ -14,7 +14,8 @@
 const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
-const wings = toolkit.wings;
+const ui = toolkit.ui;
+const pal = ui.Palette.default;
 const raster = toolkit.raster;
 const display = @import("display.zig");
 const Style = @import("style.zig").Style;
@@ -131,12 +132,12 @@ pub const Menus = struct {
         for (items) |it| {
             if (it.check != null) w.has_check = true;
             if (it.icon != null) w.has_icon = true;
-            lw = @max(lw, wings.textWidth(ef, it.label) + 10);
-            if (it.key) |k| rw = @max(rw, wings.textWidth(ef, k) + 14) else if (it.sub != null or it.nav != null) rw = @max(rw, 16);
+            lw = @max(lw, ui.textWidth(ef, it.label) + 10);
+            if (it.key) |k| rw = @max(rw, ui.textWidth(ef, k) + 14) else if (it.sub != null or it.nav != null) rw = @max(rw, 16);
         }
         if (w.has_check) lw += indicator_space;
         if (w.has_icon) lw += icon_px + 4;
-        w.width = @max(lw + rw, if (title) |t| wings.textWidth(tf, t) + 20 else 0);
+        w.width = @max(lw + rw, if (title) |t| ui.textWidth(tf, t) + 20 else 0);
         w.width = @max(w.width, 80);
         const h = w.title_h + @as(i32, @intCast(items.len)) * w.entry_h;
         // Room for the border.
@@ -279,20 +280,20 @@ pub const Menus = struct {
         }
     }
 
-    fn paint(ctx: *anyopaque, frame: *display.Frame) void {
+    fn paint(ctx: *anyopaque, frame: *ui.Paint) void {
         const w: *Win = @ptrCast(@alignCast(ctx));
         const s = w.menus.style;
         const t = &s.theme;
-        const cv = frame.cv;
-        wings.fill(cv, 0, 0, frame.width, frame.height, wings.black);
+        const cv = frame.canvas();
+        cv.fill(.{ .x = 0, .y = 0, .w = @as(i32, @intCast(frame.width)), .h = @as(i32, @intCast(frame.height)) }, pal.black);
         const x0: i32 = 1;
         var y: i32 = 1;
         if (w.title) |title| {
-            if (s.menuTexture(@intCast(w.width), @intCast(w.title_h), true)) |img| frame.image(cv, img, x0, y, w.width, w.title_h);
+            if (s.menuTexture(@intCast(w.width), @intCast(w.title_h), true)) |img| frame.drawImage(cv, img, .{ .x = x0, .y = y, .w = w.width, .h = w.title_h });
             const fh: i32 = @intCast(s.menu_title_font.height);
             var buf: [256]u8 = undefined;
             const shown = fit(s.menu_title_font, title, w.width - 12, &buf);
-            wings.drawString(cv, s.menu_title_font, Style.rgb(t.menu_title_color), x0 + 6, y + @divTrunc(w.title_h - fh, 2), shown);
+            cv.text(s.menu_title_font, .{ .x = x0 + 6, .y = y + @divTrunc(w.title_h - fh, 2) }, Style.rgb(t.menu_title_color), shown);
             y += w.title_h;
         }
         const ef = s.menu_font;
@@ -301,15 +302,15 @@ pub const Menus = struct {
         // says.
         const entries_h = @as(i32, @intCast(w.items.len)) * w.entry_h;
         const tex = s.menuTexture(@intCast(w.width), @intCast(if (s.menu_one_texture) entries_h else w.entry_h), false);
-        if (s.menu_one_texture) if (tex) |img| frame.image(cv, img, x0, y, w.width, entries_h);
+        if (s.menu_one_texture) if (tex) |img| frame.drawImage(cv, img, .{ .x = x0, .y = y, .w = w.width, .h = entries_h });
         for (w.items, 0..) |it, i| {
             const ey = y + @as(i32, @intCast(i)) * w.entry_h;
             const lit = w.highlighted == i and it.enabled;
             if (lit and s.menu_one_texture) {
-                if (s.highlightImage()) |img| frame.image(cv, img, x0, ey, w.width, w.entry_h);
+                if (s.highlightImage()) |img| frame.drawImage(cv, img, .{ .x = x0, .y = ey, .w = w.width, .h = w.entry_h });
             } else if (lit) {
-                wings.fill(cv, x0, ey, w.width, w.entry_h, Style.rgb(t.highlight_color));
-            } else if (!s.menu_one_texture) if (tex) |img| frame.image(cv, img, x0, ey, w.width, w.entry_h);
+                cv.fill(.{ .x = x0, .y = ey, .w = w.width, .h = w.entry_h }, Style.rgb(t.highlight_color));
+            } else if (!s.menu_one_texture) if (tex) |img| frame.drawImage(cv, img, .{ .x = x0, .y = ey, .w = w.width, .h = w.entry_h });
             const col = if (!it.enabled) Style.rgb(t.menu_disabled_color) else if (lit) Style.rgb(t.highlight_text_color) else Style.rgb(t.menu_text_color);
             var tx = x0 + 5;
             if (w.has_check) {
@@ -317,41 +318,41 @@ pub const Menus = struct {
                 tx += indicator_space;
             }
             if (w.has_icon) {
-                if (it.icon) |img| frame.image(cv, img, tx, ey + @divTrunc(w.entry_h - icon_px, 2), icon_px, icon_px);
+                if (it.icon) |img| frame.drawImage(cv, img, .{ .x = tx, .y = ey + @divTrunc(w.entry_h - icon_px, 2), .w = icon_px, .h = icon_px });
                 tx += icon_px + 4;
             }
             const ty = ey + @divTrunc(w.entry_h - fh, 2);
             var buf: [256]u8 = undefined;
-            wings.drawString(cv, ef, col, tx, ty, fit(ef, it.label, w.width - (tx - x0) - 18, &buf));
+            cv.text(ef, .{ .x = tx, .y = ty }, col, fit(ef, it.label, w.width - (tx - x0) - 18, &buf));
             if (it.key) |k| {
-                wings.drawString(cv, ef, col, x0 + w.width - 6 - wings.textWidth(ef, k), ty, k);
+                cv.text(ef, .{ .x = x0 + w.width - 6 - ui.textWidth(ef, k), .y = ty }, col, k);
             } else if (it.sub != null or it.nav != null) {
                 // The cascade arrow.
                 const ax: f32 = @floatFromInt(x0 + w.width - 12);
                 const ay: f32 = @floatFromInt(ey + @divTrunc(w.entry_h, 2));
-                cv.triangle(.{ .{ ax, ay - 4 }, .{ ax + 6, ay }, .{ ax, ay + 4 } }, .{ col.r, col.g, col.b });
+                cv.triangle(.{ .{ ax, ay - 4 }, .{ ax + 6, ay }, .{ ax, ay + 4 } }, col);
             }
         }
     }
 };
 
 /// Window Maker's menu check mark (menu_check_indicator).
-fn check(cv: wings.Canvas, x: i32, y: i32, col: wings.Rgb) void {
+fn check(cv: ui.Canvas, x: i32, y: i32, col: ui.Color) void {
     const rows = [_]u16{ 0x100, 0x183, 0x0c3, 0x063, 0x033, 0x01b, 0x00f, 0x007, 0x003 };
     for (rows, 0..) |bits, r| for (0..9) |b| {
-        if (bits & (@as(u16, 1) << @intCast(b)) != 0) wings.fill(cv, x + @as(i32, @intCast(b)), y + @as(i32, @intCast(r)), 1, 1, col);
+        if (bits & (@as(u16, 1) << @intCast(b)) != 0) cv.fill(.{ .x = x + @as(i32, @intCast(b)), .y = y + @as(i32, @intCast(r)), .w = 1, .h = 1 }, col);
     };
 }
 
 /// `s`, or as much of it as fits in `w` followed by an ellipsis.
-pub fn fit(f: *toolkit.font.WMFont, s: []const u8, w: i32, buf: *[256]u8) []const u8 {
-    if (wings.textWidth(f, s) <= w) return s;
+pub fn fit(f: *toolkit.ui.Font, s: []const u8, w: i32, buf: *[256]u8) []const u8 {
+    if (ui.textWidth(f, s) <= w) return s;
     var n = @min(s.len, buf.len - 3);
     while (n > 0) : (n -= 1) {
         if (n < s.len and s[n] & 0xc0 == 0x80) continue;
         @memcpy(buf[0..n], s[0..n]);
         @memcpy(buf[n..][0..3], "\u{2026}");
-        if (wings.textWidth(f, buf[0 .. n + 3]) <= w) return buf[0 .. n + 3];
+        if (ui.textWidth(f, buf[0 .. n + 3]) <= w) return buf[0 .. n + 3];
     }
     return "";
 }

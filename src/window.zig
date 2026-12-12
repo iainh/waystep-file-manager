@@ -12,8 +12,8 @@
 const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
-const wings = toolkit.wings;
-const widgets = toolkit.widgets;
+const ui = toolkit.ui;
+const pal = ui.Palette.default;
 const raster = toolkit.raster;
 const font = toolkit.font;
 const display = @import("display.zig");
@@ -34,12 +34,12 @@ const grid_mod = @import("grid.zig");
 const wrap = @import("wrap.zig");
 
 const gpa = std.heap.c_allocator;
-const Rect = wings.Rect;
-const Rgb = wings.Rgb;
+const Rect = ui.Rect;
+const Rgb = ui.Color;
 
 /// The well's colour: NeXT's light gray, a step lighter than the window.
 const paper: Rgb = .{ .r = 0xfa, .g = 0xfa, .b = 0xfa };
-const scroller_w = widgets.scroller_width;
+const scroller_w = ui.scroller_width;
 const margin = 6;
 const drag_threshold = 4;
 const double_click_ms = 400;
@@ -92,12 +92,12 @@ const ScrollDrag = struct {
 /// A scroller arrow held down, drawn pushed in until the button is released.
 const HeldArrow = struct {
     vertical: bool,
-    arrow: widgets.ScrollerArrow,
+    arrow: ui.ScrollerArrow,
 };
 
 const Rename = struct {
     name: [:0]u8,
-    field: wings.TextField,
+    field: ui.TextField,
 };
 
 /// A list view column.
@@ -465,7 +465,7 @@ pub const FolderWindow = struct {
 
     /// The column whose title's right edge is at (x, y), in the header.
     fn columnEdge(w: *const FolderWindow, h: Rect, x: i32, y: i32) ?ColumnDrag {
-        if (!h.contains(x, y)) return null;
+        if (!h.contains(.{ .x = x, .y = y })) return null;
         var left: i32 = 0;
         for (w.columns(w.geometry().viewport.w), 0..) |col, i| {
             const edge = h.x - w.scroll_x + left + col.width;
@@ -640,9 +640,9 @@ pub const FolderWindow = struct {
     const ItemRects = struct { icon: Rect, label: Rect, row: Rect };
 
     const Measure = struct {
-        f: *font.WMFont,
+        f: *ui.Font,
         pub fn width(m: Measure, s: []const u8) i32 {
-            return wings.textWidth(m.f, s);
+            return ui.textWidth(m.f, s);
         }
     };
 
@@ -657,7 +657,7 @@ pub const FolderWindow = struct {
         const fnt = w.app.style.normal();
         const fh: i32 = @intCast(fnt.height);
         const name = w.folder.entries.items[s.entry].name;
-        const tw = wings.textWidth(fnt, name);
+        const tw = ui.textWidth(fnt, name);
         switch (w.state.view) {
             .icons => {
                 const icon: Rect = .{ .x = s.x + @divTrunc(m.cell_w - m.icon, 2), .y = s.y + 4, .w = m.icon, .h = m.icon };
@@ -696,11 +696,11 @@ pub const FolderWindow = struct {
                 if (e.selected != selected_pass) continue;
                 const r = w.itemRects(s, e.selected);
                 if (w.state.view == .list) {
-                    if (r.row.contains(x, y)) return .{ .slot = i, .on_label = r.label.contains(x, y) };
+                    if (r.row.contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = r.label.contains(.{ .x = x, .y = y }) };
                     continue;
                 }
-                if (r.label.contains(x, y)) return .{ .slot = i, .on_label = true };
-                if (r.icon.contains(x, y)) return .{ .slot = i, .on_label = false };
+                if (r.label.contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = true };
+                if (r.icon.contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = false };
             }
         }
         return null;
@@ -736,29 +736,28 @@ pub const FolderWindow = struct {
 
     // ---- painting ----
 
-    fn paint(ctx: *anyopaque, frame: *display.Frame) void {
+    fn paint(ctx: *anyopaque, frame: *ui.Paint) void {
         const w: *FolderWindow = @ptrCast(@alignCast(ctx));
-        if (frame.width != w.width or frame.height != w.height) {
-            w.width = frame.width;
-            w.height = frame.height;
+        if (@as(i32, @intCast(frame.width)) != w.width or @as(i32, @intCast(frame.height)) != w.height) {
+            w.width = @as(i32, @intCast(frame.width));
+            w.height = @as(i32, @intCast(frame.height));
             w.layout_dirty = true;
         }
         w.layoutIfNeeded();
         w.clampScroll();
         const g = w.geometry();
-        const cv = frame.cv;
-        wings.fill(cv, 0, 0, frame.width, frame.height, wings.gray);
-        wings.fill(cv, g.well.x, g.well.y, g.well.w, g.well.h, paper);
+        const cv = frame.canvas();
+        cv.fill(.{ .x = 0, .y = 0, .w = @as(i32, @intCast(frame.width)), .h = @as(i32, @intCast(frame.height)) }, pal.gray);
+        cv.fill(.{ .x = g.well.x, .y = g.well.y, .w = g.well.w, .h = g.well.h }, paper);
         w.paintItems(frame, g);
         if (g.header) |h| w.paintHeader(frame, h);
         const vp = g.viewport;
-        if (g.vbar) |r| widgets.paintScroller(cv, r, true, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
+        if (g.vbar) |r| ui.paintScroller(cv, &pal, r, .vertical, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
         w.paintStatus(frame, g);
         if (w.rename) |*r| {
             const fr = w.renameRect(g);
             r.field.rect = fr;
-            r.field.focused = true;
-            r.field.paint(cv);
+            ui.look.textField(cv, &pal, &r.field, .{ .focused = true });
         }
     }
 
@@ -784,16 +783,16 @@ pub const FolderWindow = struct {
         return .{ .img = app.iconFor(w.folder, e, px), .thumb = false };
     }
 
-    fn paintItems(w: *FolderWindow, frame: *display.Frame, g: Geometry) void {
+    fn paintItems(w: *FolderWindow, frame: *ui.Paint, g: Geometry) void {
         const app = w.app;
         const vp = g.viewport;
-        const cv = frame.cv.clipped(vp.x, vp.y, vp.x + vp.w, vp.y + vp.h);
+        const cv = frame.canvas().clipped(vp.x, vp.y, vp.x + vp.w, vp.y + vp.h);
         const fnt = app.style.normal();
         const fh: i32 = @intCast(fnt.height);
         if (w.folder.err) |msg| {
             var mb: [300]u8 = undefined;
             const s = std.fmt.bufPrint(&mb, "This folder cannot be read: {s}.", .{msg}) catch "This folder cannot be read.";
-            wings.paintText(cv, fnt, vp.x + 10, vp.y + 20, vp.w - 20, .center, wings.dark_gray, true, s);
+            ui.paintText(cv, fnt, vp.x + 10, vp.y + 20, vp.w - 20, .center, pal.dark_gray, true, s);
             return;
         }
         const ox = vp.x - w.scroll_x;
@@ -816,41 +815,41 @@ pub const FolderWindow = struct {
             const lit = e.selected or is_target;
             const lr: Rect = .{ .x = r.label.x + ox, .y = r.label.y + oy, .w = r.label.w, .h = r.label.h };
             const ir: Rect = .{ .x = r.icon.x + ox, .y = r.icon.y + oy, .w = r.icon.w, .h = r.icon.h };
-            const lit_back = if (is_target) wings.dark_gray else wings.selection_back;
+            const lit_back = if (is_target) pal.dark_gray else pal.selection;
             if (w.state.view == .list and lit) {
-                fillIn(frame.cv, vp, r.row.x + ox, r.row.y + oy, @max(r.row.w, vp.w + w.scroll_x), r.row.h, lit_back);
+                fillIn(frame.canvas(), vp, r.row.x + ox, r.row.y + oy, @max(r.row.w, vp.w + w.scroll_x), r.row.h, lit_back);
             } else if (lit) {
                 // A box behind the icon and its name.
                 const bx = @min(ir.x, lr.x) - 3;
                 const by = @min(ir.y, lr.y) - 3;
                 const bw = @max(ir.x + ir.w, lr.x + lr.w) + 3 - bx;
                 const bh = @max(ir.y + ir.h, lr.y + lr.h) + 2 - by;
-                fillIn(frame.cv, vp, bx, by, bw, bh, lit_back);
-                const edge = if (is_target) wings.black else wings.selection_edge;
-                fillIn(frame.cv, vp, bx, by, bw, 1, edge);
-                fillIn(frame.cv, vp, bx, by + bh - 1, bw, 1, edge);
-                fillIn(frame.cv, vp, bx, by, 1, bh, edge);
-                fillIn(frame.cv, vp, bx + bw - 1, by, 1, bh, edge);
+                fillIn(frame.canvas(), vp, bx, by, bw, bh, lit_back);
+                const edge = if (is_target) pal.black else pal.selection_edge;
+                fillIn(frame.canvas(), vp, bx, by, bw, 1, edge);
+                fillIn(frame.canvas(), vp, bx, by + bh - 1, bw, 1, edge);
+                fillIn(frame.canvas(), vp, bx, by, 1, bh, edge);
+                fillIn(frame.canvas(), vp, bx + bw - 1, by, 1, bh, edge);
             }
             w.paintImage(frame, cv, e, px, m.icon, ir, is_target);
             // The name.
             if (!renaming) {
                 var nb: [256]u8 = undefined;
                 const shown = menu.fit(fnt, e.name, lr.w - 4, &nb);
-                const col = if (is_target) wings.white else if (e.cut) wings.dark_gray else wings.black;
+                const col = if (is_target) pal.white else if (e.cut) pal.dark_gray else pal.black;
                 if (w.state.view == .icons) {
                     // Each line centred under the icon.
                     const lab = w.nameLines(e.name, e.selected);
                     for (0..lab.n) |i| {
                         const t = lab.line(i);
-                        const tx = lr.x + 2 + @divTrunc(lr.w - 4 - wings.textWidth(fnt, t), 2);
-                        wings.drawString(cv, fnt, col, tx, lr.y + 1 + @as(i32, @intCast(i)) * fh, t);
+                        const tx = lr.x + 2 + @divTrunc(lr.w - 4 - ui.textWidth(fnt, t), 2);
+                        cv.text(fnt, .{ .x = tx, .y = lr.y + 1 + @as(i32, @intCast(i)) * fh }, col, t);
                     }
-                } else wings.drawString(cv, fnt, col, lr.x + 2, lr.y + 1, shown);
+                } else cv.text(fnt, .{ .x = lr.x + 2, .y = lr.y + 1 }, col, shown);
                 if (e.isLink() and w.state.view == .list) {
                     // Links' names are underlined, as BeOS shows them.
-                    const tw = wings.textWidth(fnt, shown);
-                    fillIn(frame.cv, vp, lr.x + 2, lr.y + fh, tw, 1, col);
+                    const tw = ui.textWidth(fnt, shown);
+                    fillIn(frame.canvas(), vp, lr.x + 2, lr.y + fh, tw, 1, col);
                 }
             }
             if (w.state.view == .list) w.paintColumns(cv, e, cols, r.row.y + oy, m.cell_h, ox, is_target);
@@ -864,7 +863,7 @@ pub const FolderWindow = struct {
                 const e = &w.folder.entries.items[s.entry];
                 const r = w.itemRects(s, false);
                 const img = w.imageFor(e, px).img;
-                frame.image(cv, app.shaded(img, false), r.icon.x + ox, r.icon.y + oy, r.icon.w, r.icon.h);
+                frame.drawImage(cv, app.shaded(img, false), .{ .x = r.icon.x + ox, .y = r.icon.y + oy, .w = r.icon.w, .h = r.icon.h });
             }
         };
         if (w.band) |b| {
@@ -872,21 +871,21 @@ pub const FolderWindow = struct {
             const y0 = @min(b.y0, b.y1) + oy;
             const bw = @max(b.x0, b.x1) + ox - x0;
             const bh = @max(b.y0, b.y1) + oy - y0;
-            fillIn(frame.cv, vp, x0, y0, bw + 1, 1, wings.black);
-            fillIn(frame.cv, vp, x0, y0 + bh, bw + 1, 1, wings.black);
-            fillIn(frame.cv, vp, x0, y0, 1, bh + 1, wings.black);
-            fillIn(frame.cv, vp, x0 + bw, y0, 1, bh + 1, wings.black);
+            fillIn(frame.canvas(), vp, x0, y0, bw + 1, 1, pal.black);
+            fillIn(frame.canvas(), vp, x0, y0 + bh, bw + 1, 1, pal.black);
+            fillIn(frame.canvas(), vp, x0, y0, 1, bh + 1, pal.black);
+            fillIn(frame.canvas(), vp, x0 + bw, y0, 1, bh + 1, pal.black);
         }
         if (w.drop_here and w.drop_target == null and w.ghost == null) {
             // A drop would go into this folder: outline the well.
-            fillIn(frame.cv, vp, vp.x, vp.y, vp.w, 2, wings.focus);
-            fillIn(frame.cv, vp, vp.x, vp.y + vp.h - 2, vp.w, 2, wings.focus);
-            fillIn(frame.cv, vp, vp.x, vp.y, 2, vp.h, wings.focus);
-            fillIn(frame.cv, vp, vp.x + vp.w - 2, vp.y, 2, vp.h, wings.focus);
+            fillIn(frame.canvas(), vp, vp.x, vp.y, vp.w, 2, pal.focus);
+            fillIn(frame.canvas(), vp, vp.x, vp.y + vp.h - 2, vp.w, 2, pal.focus);
+            fillIn(frame.canvas(), vp, vp.x, vp.y, 2, vp.h, pal.focus);
+            fillIn(frame.canvas(), vp, vp.x + vp.w - 2, vp.y, 2, vp.h, pal.focus);
         }
     }
 
-    fn paintImage(w: *FolderWindow, frame: *display.Frame, cv: font.Canvas, e: *const Entry, px: u32, size: i32, r: Rect, lit: bool) void {
+    fn paintImage(w: *FolderWindow, frame: *ui.Paint, cv: ui.Canvas, e: *const Entry, px: u32, size: i32, r: Rect, lit: bool) void {
         const app = w.app;
         const im = w.imageFor(e, px);
         var img = im.img;
@@ -900,35 +899,35 @@ pub const FolderWindow = struct {
             if (iw > ih) dh = @max(1, @divTrunc(size * ih, iw)) else dw = @max(1, @divTrunc(size * iw, ih));
             const x = r.x + @divTrunc(size - dw, 2);
             const y = r.y + size - dh;
-            frame.image(cv, img, x, y, dw, dh);
+            frame.drawImage(cv, img, .{ .x = x, .y = y, .w = dw, .h = dh });
             const k = cv.clip orelse return;
             const clip: Rect = .{ .x = k.x0, .y = k.y0, .w = k.x1 - k.x0, .h = k.y1 - k.y0 };
-            const col = wings.dark_gray;
-            fillIn(frame.cv, clip, x - 1, y - 1, dw + 2, 1, col);
-            fillIn(frame.cv, clip, x - 1, y + dh, dw + 2, 1, col);
-            fillIn(frame.cv, clip, x - 1, y, 1, dh, col);
-            fillIn(frame.cv, clip, x + dw, y, 1, dh, col);
-        } else frame.image(cv, img, r.x, r.y, r.w, r.h);
+            const col = pal.dark_gray;
+            fillIn(frame.canvas(), clip, x - 1, y - 1, dw + 2, 1, col);
+            fillIn(frame.canvas(), clip, x - 1, y + dh, dw + 2, 1, col);
+            fillIn(frame.canvas(), clip, x - 1, y, 1, dh, col);
+            fillIn(frame.canvas(), clip, x + dw, y, 1, dh, col);
+        } else frame.drawImage(cv, img, .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
         if (e.isLink() and w.state.view != .list) {
             const es = @max(8, @divTrunc(size, 2));
             const epx: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(es)) * frame.scale));
-            if (app.icons.get("emblem-symbolic-link", epx)) |em| frame.image(cv, em, r.x, r.y + size - es, es, es);
+            if (app.icons.get("emblem-symbolic-link", epx)) |em| frame.drawImage(cv, em, .{ .x = r.x, .y = r.y + size - es, .w = es, .h = es });
         }
     }
 
-    fn paintColumns(w: *FolderWindow, cv: font.Canvas, e: *const Entry, cols: [4]Column, y: i32, h: i32, ox: i32, lit_target: bool) void {
+    fn paintColumns(w: *FolderWindow, cv: ui.Canvas, e: *const Entry, cols: [4]Column, y: i32, h: i32, ox: i32, lit_target: bool) void {
         const fnt = w.app.style.normal();
         const fh: i32 = @intCast(fnt.height);
         const ty = y + @divTrunc(h - fh, 2);
-        const col_rgb = if (lit_target) wings.white else wings.black;
+        const col_rgb = if (lit_target) pal.white else pal.black;
         var x = ox + cols[0].width;
         for (cols[1..]) |col| {
             var buf: [256]u8 = undefined;
             const text = w.columnText(e, col.key, &buf);
             var fb: [256]u8 = undefined;
             const shown = menu.fit(fnt, text, col.width - 12, &fb);
-            const tx = if (col.key == .size) x + col.width - 8 - wings.textWidth(fnt, shown) else x + 6;
-            wings.drawString(cv, fnt, col_rgb, tx, ty, shown);
+            const tx = if (col.key == .size) x + col.width - 8 - ui.textWidth(fnt, shown) else x + 6;
+            cv.text(fnt, .{ .x = tx, .y = ty }, col_rgb, shown);
             x += col.width;
         }
     }
@@ -952,49 +951,49 @@ pub const FolderWindow = struct {
         return w.app.db.comment(w.app.io, m) orelse m;
     }
 
-    fn paintHeader(w: *FolderWindow, frame: *display.Frame, h: Rect) void {
-        const cv = frame.cv.clipped(h.x, h.y, h.x + h.w, h.y + h.h);
+    fn paintHeader(w: *FolderWindow, frame: *ui.Paint, h: Rect) void {
+        const cv = frame.canvas().clipped(h.x, h.y, h.x + h.w, h.y + h.h);
         const fnt = w.app.style.normal();
         const fh: i32 = @intCast(fnt.height);
         var x = h.x - w.scroll_x;
         for (w.columns(w.geometry().viewport.w)) |col| {
             const cw = col.width;
             if (x + cw > h.x and x < h.x + h.w) {
-                const s = wings.Sub.begin(frame.cv, .{ .x = @max(x, h.x), .y = h.y, .w = @min(x + cw, h.x + h.w) - @max(x, h.x), .h = h.h }) catch continue;
-                wings.controlFace(s.cv, x - @max(x, h.x), 0, cw, h.h, if (w.sort.key == col.key) .pushed else .normal, false);
-                s.commit();
+                // Cut off at the header's ends, its edges with it.
+                const v = frame.canvas().view(.{ .x = @max(x, h.x), .y = h.y, .w = @min(x + cw, h.x + h.w) - @max(x, h.x), .h = h.h });
+                ui.look.face(v, &pal, .{ .x = x - @max(x, h.x), .y = 0, .w = cw, .h = h.h }, if (w.sort.key == col.key) .pushed else .normal, .vertical);
             }
-            wings.drawString(cv, fnt, wings.black, x + 6, h.y + @divTrunc(h.h - fh, 2), col.title);
+            cv.text(fnt, .{ .x = x + 6, .y = h.y + @divTrunc(h.h - fh, 2) }, pal.black, col.title);
             if (w.sort.key == col.key) {
                 // The sort order's arrow.
                 const ax: f32 = @floatFromInt(x + cw - 14);
                 const ay: f32 = @floatFromInt(h.y + @divTrunc(h.h, 2));
                 const pts: [3][2]f32 = if (w.sort.descending) .{ .{ ax, ay - 3 }, .{ ax + 8, ay - 3 }, .{ ax + 4, ay + 3 } } else .{ .{ ax, ay + 3 }, .{ ax + 8, ay + 3 }, .{ ax + 4, ay - 3 } };
-                cv.triangle(pts, .{ wings.mark.r, wings.mark.g, wings.mark.b });
+                cv.triangle(pts, pal.mark);
             }
             x += cw;
         }
     }
 
-    fn paintStatus(w: *FolderWindow, frame: *display.Frame, g: Geometry) void {
+    fn paintStatus(w: *FolderWindow, frame: *ui.Paint, g: Geometry) void {
         const app = w.app;
-        const cv = frame.cv;
+        const cv = frame.canvas();
         const st = g.status;
-        wings.gradient(cv, st.x, st.y, st.w, st.h, .{ .r = 0xec, .g = 0xec, .b = 0xec }, wings.gray, false);
+        cv.gradient(.{ .x = st.x, .y = st.y, .w = st.w, .h = st.h }, .{ .r = 0xec, .g = 0xec, .b = 0xec }, pal.gray, .vertical);
         // A dark line parts it from the content, which reaches it.
-        wings.line(cv, st.x, st.y, st.x + st.w - 1, st.y, wings.dark_gray);
-        wings.line(cv, st.x, st.y + 1, st.x + st.w - 1, st.y + 1, wings.white);
+        cv.fill(.{ .x = st.x, .y = st.y, .w = st.w, .h = 1 }, pal.dark_gray);
+        cv.fill(.{ .x = st.x, .y = st.y + 1, .w = st.w, .h = 1 }, pal.white);
         // The path button: the folder's icon, opening its parents.
         const pb = g.path_button;
         const pushed = w.path_menu_open and app.menus.isOpen();
-        wings.buttonFace(cv, pb.x, pb.y, pb.w, pb.h, if (pushed) .pushed else .normal);
+        ui.look.buttonFace(cv, &pal, .{ .x = pb.x, .y = pb.y, .w = pb.w, .h = pb.h }, if (pushed) .pushed else .normal);
         const isz: i32 = 16;
         const px: u32 = @intFromFloat(@ceil(16 * frame.scale));
         const icon = if (w.folder.disks) (app.icons.get("drive-harddisk", px) orelse app.folderIcon("/", px)) else app.folderIcon(w.folder.path, px);
-        frame.image(cv, icon, pb.x + 4, pb.y + @divTrunc(pb.h - isz, 2), isz, isz);
+        frame.drawImage(cv, icon, .{ .x = pb.x + 4, .y = pb.y + @divTrunc(pb.h - isz, 2), .w = isz, .h = isz });
         const ax: f32 = @floatFromInt(pb.x + pb.w - 9);
         const ay: f32 = @floatFromInt(pb.y + @divTrunc(pb.h, 2));
-        cv.triangle(.{ .{ ax - 3, ay - 2 }, .{ ax + 3, ay - 2 }, .{ ax, ay + 2 } }, .{ wings.mark.r, wings.mark.g, wings.mark.b });
+        cv.triangle(.{ .{ ax - 3, ay - 2 }, .{ ax + 3, ay - 2 }, .{ ax, ay + 2 } }, pal.mark);
         // What the window holds.
         const sf = app.style.small_font;
         const fh: i32 = @intCast(sf.height);
@@ -1017,12 +1016,12 @@ pub const FolderWindow = struct {
         // Without the scroller, the text may reach the window's edge.
         const tx1 = if (g.hbar) |r| r.x - 6 else st.x + st.w - 6;
         const tcv = cv.clipped(tx, st.y, tx1, st.y + st.h);
-        wings.drawString(tcv, sf, wings.black, tx, st.y + @divTrunc(st.h - fh, 2), menu.fit(sf, text, tx1 - tx, &fb));
-        if (g.hbar) |r| widgets.paintScroller(cv, r, false, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false), w.heldArrow(false));
+        tcv.text(sf, .{ .x = tx, .y = st.y + @divTrunc(st.h - fh, 2) }, pal.black, menu.fit(sf, text, tx1 - tx, &fb));
+        if (g.hbar) |r| ui.paintScroller(cv, &pal, r, .horizontal, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false), w.heldArrow(false));
     }
 
     /// The arrow held down on the vertical or the horizontal scroller.
-    fn heldArrow(w: *const FolderWindow, vertical: bool) widgets.ScrollerArrow {
+    fn heldArrow(w: *const FolderWindow, vertical: bool) ui.ScrollerArrow {
         const a = w.held_arrow orelse return .none;
         return if (a.vertical == vertical) a.arrow else .none;
     }
@@ -1035,7 +1034,7 @@ pub const FolderWindow = struct {
         const idx = (@intFromPtr(e) - @intFromPtr(w.folder.entries.items.ptr)) / @sizeOf(Entry);
         const slot = w.slotOf(idx) orelse return .{};
         const lr = w.itemRects(w.slots.items[slot], false).label;
-        const fw = @max(140, wings.textWidth(w.app.style.normal(), r.field.text.items) + 24);
+        const fw = @max(140, ui.textWidth(w.app.style.normal(), r.field.text.items) + 24);
         const cx = lr.x + @divTrunc(lr.w, 2);
         const x = if (w.state.view == .icons) cx - @divTrunc(fw, 2) else lr.x - 2;
         return .{ .x = x + g.viewport.x - w.scroll_x, .y = lr.y - 2 + g.viewport.y - w.scroll_y, .w = fw, .h = fh + 6 };
@@ -1064,18 +1063,18 @@ pub const FolderWindow = struct {
     /// is dragged.
     fn pressScroller(w: *FolderWindow, r: Rect, vertical: bool, x: i32, y: i32) void {
         const v = w.axis(vertical);
-        const p = widgets.scrollerParts(r, vertical, v[0], v[1], v[2]);
+        const p = ui.scrollerParts(r, if (vertical) .vertical else .horizontal, v[0], v[1], v[2]);
         const step = w.metrics().cell_h;
-        if (p.less.contains(x, y)) {
+        if (p.less.contains(.{ .x = x, .y = y })) {
             w.held_arrow = .{ .vertical = vertical, .arrow = .less };
             return w.scrollBy(vertical, -step);
         }
-        if (p.more.contains(x, y)) {
+        if (p.more.contains(.{ .x = x, .y = y })) {
             w.held_arrow = .{ .vertical = vertical, .arrow = .more };
             return w.scrollBy(vertical, step);
         }
         const k = p.knob orelse return;
-        if (k.contains(x, y)) {
+        if (k.contains(.{ .x = x, .y = y })) {
             w.scroll_drag = .{ .vertical = vertical, .grab = if (vertical) y - k.y else x - k.x };
             return;
         }
@@ -1087,7 +1086,7 @@ pub const FolderWindow = struct {
         const g = w.geometry();
         const r = (if (sd.vertical) g.vbar else g.hbar) orelse return;
         const v = w.axis(sd.vertical);
-        const p = widgets.scrollerParts(r, sd.vertical, v[0], v[1], v[2]);
+        const p = ui.scrollerParts(r, if (sd.vertical) .vertical else .horizontal, v[0], v[1], v[2]);
         const k = p.knob orelse return;
         const len = if (sd.vertical) p.trough.h else p.trough.w;
         const kl = if (sd.vertical) k.h else k.w;
@@ -1108,12 +1107,12 @@ pub const FolderWindow = struct {
         const fnt = w.app.style.normal();
         const key: folder_mod.SortKey = @fromBackingInt(@intCast(i));
         // The title, and the sort order's arrow beside it.
-        var width = wings.textWidth(fnt, column_titles[i]) + @as(i32, if (w.sort.key == key) 26 else 12);
+        var width = ui.textWidth(fnt, column_titles[i]) + @as(i32, if (w.sort.key == key) 26 else 12);
         // A name follows its icon.
         const pad = if (key == .name) w.metrics().icon + 16 else 12;
         for (w.slots.items) |s| {
             var buf: [256]u8 = undefined;
-            width = @max(width, wings.textWidth(fnt, w.columnText(&w.folder.entries.items[s.entry], key, &buf)) + pad);
+            width = @max(width, ui.textWidth(fnt, w.columnText(&w.folder.entries.items[s.entry], key, &buf)) + pad);
         }
         w.state.columns[i] = @max(min_column, width);
         w.layout_dirty = true;
@@ -1247,15 +1246,14 @@ pub const FolderWindow = struct {
         if (w.folder.disks or w.isTrash()) return;
         w.cancelRename();
         const z = gpa.dupeSentinel(u8, name, 0) catch return;
-        var field = wings.TextField.init(w.app.style.normal(), .{ .w = 140, .h = @as(i32, @intCast(w.app.style.normal().height)) + 6 });
-        field.setText(name);
+        var field = ui.TextField.init(w.app.style.normal(), .{ .w = 140, .h = @as(i32, @intCast(w.app.style.normal().height)) + 6 });
+        field.setText(gpa, name) catch {};
         // The name without its extension, as Tracker selects it.
         var stem = name.len;
         if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| if (dot > 0) {
             stem = dot;
         };
         field.select(0, stem);
-        field.focused = true;
         w.rename = .{ .name = z, .field = field };
         if (w.folder.find(name)) |e| {
             const idx = (@intFromPtr(e) - @intFromPtr(w.folder.entries.items.ptr)) / @sizeOf(Entry);
@@ -1267,7 +1265,7 @@ pub const FolderWindow = struct {
     pub fn cancelRename(w: *FolderWindow) void {
         if (w.rename) |*r| {
             gpa.free(r.name);
-            r.field.deinit();
+            r.field.deinit(gpa);
         }
         w.rename = null;
         w.rename_drag = false;
@@ -1322,13 +1320,14 @@ pub const FolderWindow = struct {
             c.XKB_KEY_Escape => return w.cancelRename(),
             else => {},
         }
-        switch (r.field.key(k.sym, .{ .shift = k.mods.shift, .ctrl = k.mods.ctrl }, k.utf8)) {
+        const result = r.field.key(gpa, .fromKeysym(k.sym, k.utf8), .{ .shift = k.mods.shift, .ctrl = k.mods.ctrl }) catch return;
+        switch (result) {
             .copy, .cut => |what| {
                 const text = r.field.selectedText();
                 if (text.len > 0) {
                     const items = [_]display.PayloadItem{ .{ .mime = "text/plain;charset=utf-8", .data = text }, .{ .mime = "text/plain", .data = text } };
                     w.app.disp.setSelection(.{ .items = &items });
-                    if (what == .cut) r.field.replaceSelection("");
+                    if (what == .cut) r.field.replaceSelection(gpa, "") catch {};
                 }
             },
             .paste => w.app.disp.readSelection("text/plain;charset=utf-8", w, onPasteText),
@@ -1343,7 +1342,7 @@ pub const FolderWindow = struct {
         const r = &(w.rename orelse return);
         // A name is one line.
         const line = std.mem.sliceTo(data, '\n');
-        r.field.paste(std.mem.trim(u8, line, "\r"));
+        r.field.paste(gpa, std.mem.trim(u8, line, "\r")) catch {};
         w.surface.redraw();
     }
 
@@ -1420,7 +1419,7 @@ pub const FolderWindow = struct {
         const mods = app.disp.mods;
         const g = w.geometry();
         if (w.rename) |*r| {
-            if (r.field.rect.contains(x, y) and button == c.BTN_LEFT) {
+            if (r.field.rect.contains(.{ .x = x, .y = y }) and button == c.BTN_LEFT) {
                 r.field.press(x - r.field.rect.x);
                 w.rename_drag = true;
                 w.surface.redraw();
@@ -1430,12 +1429,12 @@ pub const FolderWindow = struct {
         }
         w.rename_at = null;
         if (button == c.BTN_LEFT) {
-            if (g.vbar) |r| if (r.contains(x, y)) return w.pressScroller(r, true, x, y);
-            if (g.hbar) |r| if (r.contains(x, y)) return w.pressScroller(r, false, x, y);
-            if (g.path_button.contains(x, y)) return w.openPathMenu(g);
-            if (g.header) |h| if (h.contains(x, y)) return w.pressHeader(h, x, y, time);
+            if (g.vbar) |r| if (r.contains(.{ .x = x, .y = y })) return w.pressScroller(r, true, x, y);
+            if (g.hbar) |r| if (r.contains(.{ .x = x, .y = y })) return w.pressScroller(r, false, x, y);
+            if (g.path_button.contains(.{ .x = x, .y = y })) return w.openPathMenu(g);
+            if (g.header) |h| if (h.contains(.{ .x = x, .y = y })) return w.pressHeader(h, x, y, time);
         }
-        if (!g.viewport.contains(x, y)) return;
+        if (!g.viewport.contains(.{ .x = x, .y = y })) return;
         const cp = w.toContent(g, x, y);
         const hit = w.hitAt(cp[0], cp[1]);
         if (button == c.BTN_RIGHT) {
@@ -1621,7 +1620,7 @@ pub const FolderWindow = struct {
     /// entry index), or the window itself.
     fn dropAt(w: *FolderWindow, x: i32, y: i32) struct { entry: ?usize, here: bool } {
         const g = w.geometry();
-        if (!g.well.contains(x, y)) return .{ .entry = null, .here = false };
+        if (!g.well.contains(.{ .x = x, .y = y })) return .{ .entry = null, .here = false };
         const own = if (w.app.drag) |d| d.origin == w else false;
         const cp = w.toContent(g, x, y);
         if (w.hitAt(cp[0], cp[1])) |h| {
@@ -1657,7 +1656,7 @@ pub const FolderWindow = struct {
                 w.drop_target = t.entry;
                 w.drop_here = t.here;
                 w.aimSpring(t.entry);
-                w.ghost = if (own and t.entry == null and w.state.view != .list and w.geometry().well.contains(p[0], p[1])) p else null;
+                w.ghost = if (own and t.entry == null and w.state.view != .list and w.geometry().well.contains(.{ .x = p[0], .y = p[1] })) p else null;
                 w.surface.redraw();
                 if (t.entry != null) return .move;
                 if (own) return if (w.ghost != null) .move else .none;
@@ -1878,7 +1877,7 @@ pub const FolderWindow = struct {
         const g = w.geometry();
         if (w.folder.find(name)) |e| {
             e.selected = true;
-            if (w.state.view != .list and g.viewport.contains(w.mx, w.my)) {
+            if (w.state.view != .list and g.viewport.contains(.{ .x = w.mx, .y = w.my })) {
                 w.layoutIfNeeded();
                 const m = w.metrics();
                 const cp = w.toContent(g, w.mx, w.my);
@@ -2057,10 +2056,10 @@ fn intersects(r: Rect, x0: i32, y0: i32, x1: i32, y1: i32) bool {
 }
 
 /// Fills the part of a rectangle inside `clip`.
-fn fillIn(cv: font.Canvas, clip: Rect, x: i32, y: i32, w: i32, h: i32, col: Rgb) void {
+fn fillIn(cv: ui.Canvas, clip: Rect, x: i32, y: i32, w: i32, h: i32, col: Rgb) void {
     const x0 = @max(x, clip.x);
     const y0 = @max(y, clip.y);
     const x1 = @min(x + w, clip.x + clip.w);
     const y1 = @min(y + h, clip.y + clip.h);
-    if (x1 > x0 and y1 > y0) wings.fill(cv, x0, y0, x1 - x0, y1 - y0, col);
+    if (x1 > x0 and y1 > y0) cv.fill(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 }, col);
 }

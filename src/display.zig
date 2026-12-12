@@ -17,13 +17,13 @@
 const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
-const font = toolkit.font;
+const ui = toolkit.ui;
 const raster = toolkit.raster;
 
 const gpa = std.heap.c_allocator;
 const log = std.log.scoped(.display);
 
-pub const Mods = toolkit.widgets.Mods;
+pub const Mods = ui.Mods;
 
 pub const Input = union(enum) {
     motion: struct { x: i32, y: i32 },
@@ -55,9 +55,9 @@ pub const DndReply = Action;
 
 pub const Handler = struct {
     ctx: *anyopaque,
-    /// Paint the whole surface into `frame`, `frame.width` x
-    /// `frame.height` logical pixels.
-    paint: *const fn (ctx: *anyopaque, frame: *Frame) void,
+    /// Paint the whole surface into `paint`, `paint.width` x
+    /// `paint.height` logical pixels.
+    paint: *const fn (ctx: *anyopaque, paint: *ui.Paint) void,
     input: *const fn (ctx: *anyopaque, ev: Input) void,
     /// The window was closed (its close button) or the pop-up dismissed.
     close: *const fn (ctx: *anyopaque) void,
@@ -66,110 +66,9 @@ pub const Handler = struct {
     dnd: ?*const fn (ctx: *anyopaque, ev: Dnd) DndReply = null,
 };
 
-/// An image drawn at device pixels into a logical rectangle after the
-/// canvas is scaled, clipped to a logical rectangle.
-const Picture = struct { image: *raster.Image, x: i32, y: i32, w: i32, h: i32, clip: ?font.Canvas.Clip };
-
-/// What a paint draws into: the logical canvas, and images to draw at
-/// device pixels.
-pub const Frame = struct {
-    cv: font.Canvas,
-    scale: f32,
-    width: i32,
-    height: i32,
-    pictures: std.ArrayList(Picture) = .empty,
-
-    /// Draws `img` scaled to the logical rectangle, clipped to `cv`'s clip
-    /// (a canvas from `cv.clipped`), sharp on scaled outputs. Takes a
-    /// reference to `img`.
-    pub fn image(f: *Frame, cv: font.Canvas, img: *raster.Image, x: i32, y: i32, w: i32, h: i32) void {
-        if (w <= 0 or h <= 0) return;
-        if (f.scale == 1) {
-            blit(f.cv, img, x, y, w, h, cv.clip);
-            return;
-        }
-        f.pictures.append(gpa, .{ .image = img.retain(), .x = x, .y = y, .w = w, .h = h, .clip = cv.clip }) catch {};
-    }
-};
-
-/// `img` scaled to w x h at (x, y) on `cv` (device pixels), alpha
-/// blended, inside `clip` (logical) when given.
-fn blit(cv: font.Canvas, img: *raster.Image, x: i32, y: i32, w: i32, h: i32, clip: ?font.Canvas.Clip) void {
-    const scaled = scaledImage(img, w, h) orelse return;
-    var x0: i32 = @max(x, 0);
-    var y0: i32 = @max(y, 0);
-    var x1: i32 = @min(x + w, @as(i32, @intCast(cv.width)));
-    var y1: i32 = @min(y + h, @as(i32, @intCast(cv.height)));
-    if (clip) |k| {
-        x0 = @max(x0, cv.dev(k.x0));
-        y0 = @max(y0, cv.dev(k.y0));
-        x1 = @min(x1, cv.dev(k.x1));
-        y1 = @min(y1, cv.dev(k.y1));
-    }
-    if (x0 >= x1 or y0 >= y1) return;
-    const ch = scaled.channels();
-    const src = scaled.pixels();
-    const sw: usize = scaled.width;
-    var py = y0;
-    while (py < y1) : (py += 1) {
-        const sy: usize = @intCast(py - y);
-        var px = x0;
-        var o = (@as(usize, @intCast(py)) * cv.width + @as(usize, @intCast(px))) * 4;
-        while (px < x1) : (px += 1) {
-            const so = (sy * sw + @as(usize, @intCast(px - x))) * ch;
-            const a: u32 = if (ch == 4) src[so + 3] else 255;
-            if (a == 255) {
-                cv.pixels[o] = src[so];
-                cv.pixels[o + 1] = src[so + 1];
-                cv.pixels[o + 2] = src[so + 2];
-            } else if (a != 0) {
-                inline for (0..3) |k| {
-                    const d: u32 = cv.pixels[o + k];
-                    cv.pixels[o + k] = @intCast((src[so + k] * a + d * (255 - a) + 127) / 255);
-                }
-            }
-            o += 4;
-        }
-    }
-}
-
-/// Images scaled to a size other than their own, kept while frames draw
-/// them, so an icon is not scaled again on every repaint. Each entry holds
-/// a reference to its source, so a source's address cannot be reused while
-/// it is a key. Main thread only.
-const Scaled = struct { src: *raster.Image, w: i32, h: i32, img: *raster.Image, used: bool };
-var scaled_cache: std.ArrayList(Scaled) = .empty;
-
-fn scaledImage(img: *raster.Image, w: i32, h: i32) ?*raster.Image {
-    if (img.width == w and img.height == h) return img;
-    for (scaled_cache.items) |*e| if (e.src == img and e.w == w and e.h == h) {
-        e.used = true;
-        return e.img;
-    };
-    const scaled = @import("icons.zig").scale(img, @intCast(w), @intCast(h)) orelse return null;
-    scaled_cache.append(gpa, .{ .src = img.retain(), .w = w, .h = h, .img = scaled, .used = true }) catch {
-        img.release();
-        scaled.release();
-        return null;
-    };
-    return scaled;
-}
-
-/// Drops the scaled images no frame drew since the last sweep.
-fn sweepScaled() void {
-    var i: usize = 0;
-    while (i < scaled_cache.items.len) {
-        const e = &scaled_cache.items[i];
-        if (e.used) {
-            e.used = false;
-            i += 1;
-            continue;
-        }
-        e.src.release();
-        e.img.release();
-        _ = scaled_cache.swapRemove(i);
-    }
-}
+/// Images scaled for the windows' pictures, kept from frame to frame,
+/// scaled so their transparent edges stay clean. Main thread only.
+var image_cache: ui.Paint.ImageCache = .{ .gpa = gpa, .scaler = @import("icons.zig").scale };
 
 /// A file descriptor polled with the connection: `ready(ctx)` runs when it
 /// is readable (or closed).
@@ -415,41 +314,18 @@ pub const Surface = struct {
 
     fn present(s: *Surface) void {
         s.dirty = false;
-        defer sweepScaled();
+        defer image_cache.sweep();
         const sc = s.scale();
-        const lw: u32 = @intCast(@max(s.width, 1));
-        const lh: u32 = @intCast(@max(s.height, 1));
-        const pixels = gpa.alloc(u8, @as(usize, lw) * lh * 4) catch return;
-        defer gpa.free(pixels);
-        @memset(pixels, 0xff);
-        var dlog: font.DeviceLog = .{ .gpa = gpa };
-        defer dlog.deinit();
-        var frame: Frame = .{
-            .cv = .{ .width = lw, .height = lh, .pixels = pixels, .log = if (sc != 1) &dlog else null },
-            .scale = sc,
-            .width = @intCast(lw),
-            .height = @intCast(lh),
-        };
-        defer {
-            for (frame.pictures.items) |p| p.image.release();
-            frame.pictures.deinit(gpa);
-        }
-        s.handler.paint(s.handler.ctx, &frame);
-
-        const dw: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(lw)) * sc));
-        const dh: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(lh)) * sc));
+        var paint = ui.Paint.init(gpa, @intCast(@max(s.width, 1)), @intCast(@max(s.height, 1)), sc, &image_cache) catch return;
+        defer paint.deinit();
+        s.handler.paint(s.handler.ctx, &paint);
+        paint.flush(null);
+        const lw = paint.width;
+        const lh = paint.height;
+        const dw: i32 = @intCast(paint.deviceWidth());
+        const dh: i32 = @intCast(paint.deviceHeight());
         const buf = s.buffer(dw, dh) orelse return;
-        if (sc == 1) {
-            toXrgb(buf.data, pixels);
-        } else {
-            const dev = gpa.alloc(u8, buf.data.len) catch return;
-            defer gpa.free(dev);
-            const cv: font.Canvas = .{ .width = @intCast(dw), .height = @intCast(dh), .pixels = dev, .scale = sc };
-            upscale(pixels, lw, lh, dev, @intCast(dw), sc);
-            for (frame.pictures.items) |p| blit(cv, p.image, cv.dev(p.x), cv.dev(p.y), cv.dev(p.x + p.w) - cv.dev(p.x), cv.dev(p.y + p.h) - cv.dev(p.y), p.clip);
-            dlog.replay(cv, 0, 0);
-            toXrgb(buf.data, dev);
-        }
+        paint.output(buf.data);
         c.wl_surface_attach(s.wl, buf.wl, 0, 0);
         if (s.viewport) |v| {
             c.wp_viewport_set_destination(v, s.onScreen(@intCast(lw)), s.onScreen(@intCast(lh)));
@@ -1545,39 +1421,4 @@ fn fromWlAction(a: u32) Action {
     if (a & c.WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE != 0) return .move;
     if (a & c.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY != 0) return .copy;
     return .none;
-}
-
-/// RGBA bytes to XRGB8888 (B, G, R, X in memory), opaque.
-fn toXrgb(dst: []u8, src: []const u8) void {
-    const n = @min(src.len, dst.len) / 4;
-    for (0..n) |i| {
-        const v = std.mem.readInt(u32, src[i * 4 ..][0..4], .little);
-        const out = 0xff000000 | (v & 0x00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
-        std.mem.writeInt(u32, dst[i * 4 ..][0..4], out, .little);
-    }
-}
-
-/// Each device pixel takes the logical pixel it falls in. The source
-/// column of each device column is worked out once, and a device row from
-/// the same logical row as the one above is a copy of it.
-fn upscale(src: []const u8, sw: u32, sh: u32, dst: []u8, dw: u32, s: f32) void {
-    const dh: u32 = @intCast(dst.len / 4 / dw);
-    const cols = gpa.alloc(u32, dw) catch return;
-    defer gpa.free(cols);
-    for (cols, 0..) |*col, x| col.* = @min(sw - 1, @as(u32, @intFromFloat(@as(f32, @floatFromInt(x)) / s)));
-    const src32: [*]const u32 = @ptrCast(@alignCast(src.ptr));
-    const dst32: [*]u32 = @ptrCast(@alignCast(dst.ptr));
-    var prev: ?struct { sy: u32, y: u32 } = null;
-    var y: u32 = 0;
-    while (y < dh) : (y += 1) {
-        const sy = @min(sh - 1, @as(u32, @intFromFloat(@as(f32, @floatFromInt(y)) / s)));
-        const row = dst32[@as(usize, y) * dw ..][0..dw];
-        if (prev) |p| if (p.sy == sy) {
-            @memcpy(row, dst32[@as(usize, p.y) * dw ..][0..dw]);
-            continue;
-        };
-        const srow = src32[@as(usize, sy) * sw ..];
-        for (row, cols) |*d, col| d.* = srow[col];
-        prev = .{ .sy = sy, .y = y };
-    }
 }

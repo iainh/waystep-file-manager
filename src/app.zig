@@ -170,7 +170,7 @@ pub const App = struct {
         app.style.reloadFonts(fonts.atZoom(app.disp.zoom)) catch return;
         const st = app.style;
         for (app.windows.items) |w| w.cancelRename();
-        for (app.panels.items) |p| p.ui = .{ .scr = st.scr, .title_font = st.big_font, .small_font = st.small_font };
+        for (app.panels.items) |p| p.ui.theme.setFonts(st.lib, st.config) catch {};
         app.disp.redrawAll();
     }
 
