@@ -16,7 +16,7 @@ const ui = toolkit.ui;
 const pal = ui.Palette.default;
 const raster = toolkit.raster;
 const font = toolkit.font;
-const display = @import("display.zig");
+const display = toolkit.client;
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const Cmd = app_mod.Cmd;
@@ -809,7 +809,7 @@ pub const FolderWindow = struct {
 
     // ---- painting ----
 
-    fn paint(ctx: *anyopaque, frame: *ui.Paint) void {
+    fn paint(ctx: *anyopaque, frame: *ui.Paint) ?ui.Rect {
         const w: *FolderWindow = @ptrCast(@alignCast(ctx));
         if (@as(i32, @intCast(frame.width)) != w.width or @as(i32, @intCast(frame.height)) != w.height) {
             w.width = @as(i32, @intCast(frame.width));
@@ -832,6 +832,7 @@ pub const FolderWindow = struct {
             r.field.rect = fr;
             ui.look.textField(cv, &pal, &r.field, .{ .focused = true });
         }
+        return null;
     }
 
     /// How far above or left of the origin moved icons reach, so they

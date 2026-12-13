@@ -9,7 +9,7 @@ const c = @import("c");
 const toolkit = @import("toolkit");
 const raster = toolkit.raster;
 const xdgmenu = toolkit.xdgmenu;
-const display = @import("display.zig");
+const display = toolkit.client;
 const Style = @import("style.zig").Style;
 const mime_mod = @import("mime.zig");
 const icons_mod = @import("icons.zig");
@@ -124,6 +124,8 @@ pub const App = struct {
     gtk: toolkit.gtk_settings.Watcher = .{},
 
     pub fn create(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) !*App {
+        // Icons scaled so their transparent edges stay clean.
+        display.image_cache.scaler = @import("icons.zig").scale;
         const disp = try display.Display.connect();
         // Windows are laid out for WINGs' 12 pixels and enlarged for a
         // larger font, the font making up the rest.

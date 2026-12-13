@@ -17,7 +17,7 @@ const toolkit = @import("toolkit");
 const ui = toolkit.ui;
 const pal = ui.Palette.default;
 const raster = toolkit.raster;
-const display = @import("display.zig");
+const display = toolkit.client;
 const Style = @import("style.zig").Style;
 
 const gpa = std.heap.c_allocator;
@@ -280,7 +280,7 @@ pub const Menus = struct {
         }
     }
 
-    fn paint(ctx: *anyopaque, frame: *ui.Paint) void {
+    fn paint(ctx: *anyopaque, frame: *ui.Paint) ?ui.Rect {
         const w: *Win = @ptrCast(@alignCast(ctx));
         const s = w.menus.style;
         const t = &s.theme;
@@ -333,6 +333,7 @@ pub const Menus = struct {
                 cv.triangle(.{ .{ ax, ay - 4 }, .{ ax + 6, ay }, .{ ax, ay + 4 } }, col);
             }
         }
+        return null;
     }
 };
 

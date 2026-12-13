@@ -14,7 +14,7 @@ const toolkit = @import("toolkit");
 const ui = toolkit.ui;
 const pal = ui.Palette.default;
 const raster = toolkit.raster;
-const display = @import("display.zig");
+const display = toolkit.client;
 const Id = ui.Id;
 const Ui = ui.Context;
 const Rect = ui.Rect;
@@ -155,6 +155,8 @@ pub const Panel = struct {
         p.surface = p.app.disp.window(.{
             .ctx = p,
             .paint = paint,
+            .overlay = overlay,
+            .ui = &p.ui,
             .input = input,
             .close = onClose,
             .dnd = onDnd,
@@ -239,14 +241,13 @@ pub const Panel = struct {
         u.begin(e, null);
         p.build() catch |err| std.log.err("handling input: {t}", .{err});
         u.end();
-        p.showCursor();
         if (u.changed or e != .motion) {
             u.changed = false;
             if (p.surface) |s| s.redraw();
         }
     }
 
-    fn paint(ctx: *anyopaque, paint_: *ui.Paint) void {
+    fn paint(ctx: *anyopaque, paint_: *ui.Paint) ?ui.Rect {
         const p: *Panel = @ptrCast(@alignCast(ctx));
         p.width = @intCast(paint_.width);
         p.height = @intCast(paint_.height);
@@ -254,16 +255,12 @@ pub const Panel = struct {
         p.ui.begin(.none, paint_.surface());
         p.build() catch |err| std.log.err("drawing a panel: {t}", .{err});
         p.ui.end();
-        p.showCursor();
-        if (p.ui.overlay(paint_.surface())) |r| paint_.flush(r);
+        return null;
     }
 
-    /// The shape the toolkit asks for, unless a drag shows its own. The
-    /// display sends it only when it changes.
-    fn showCursor(p: *Panel) void {
-        const s = p.surface orelse return;
-        if (s.disp.dragging) return;
-        s.setCursor(p.ui.cursor);
+    fn overlay(ctx: *anyopaque, paint_: *ui.Paint) ?ui.Rect {
+        const p: *Panel = @ptrCast(@alignCast(ctx));
+        return p.ui.overlay(paint_.surface());
     }
 
     /// Return chooses the default button, Escape the cancelling one.

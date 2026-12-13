@@ -82,7 +82,7 @@ fn absolute(arena: std.mem.Allocator, arg: []const u8) ?[]const u8 {
 }
 
 test {
-    _ = @import("display.zig");
+    _ = @import("toolkit").client;
     _ = @import("mime.zig");
     _ = @import("icons.zig");
     _ = @import("apps.zig");
