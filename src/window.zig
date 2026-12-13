@@ -1456,9 +1456,11 @@ pub const FolderWindow = struct {
             return w.updateBand();
         }
         const p = &(w.press orelse {
-            // Over a column title's edge, the pointer shows it can be dragged.
+            // Over a column title's edge, the pointer shows it can be
+            // dragged; over the name being edited, an I-beam.
             const on_edge = if (g.header) |h| w.columnEdge(h, x, y) != null else false;
-            w.surface.setCursor(if (on_edge) c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE else c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+            const on_field = if (w.rename) |*r| r.field.rect.contains(.{ .x = x, .y = y }) else false;
+            w.surface.setCursor(if (on_edge) .col_resize else if (on_field) .text else .default);
             return;
         });
         if (p.dragged) return;

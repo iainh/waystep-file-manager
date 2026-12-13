@@ -271,12 +271,12 @@ pub const Surface = struct {
     }
 
     /// Sets the pointer's look while it is over this surface.
-    pub fn setCursor(s: *Surface, shape: u32) void {
+    pub fn setCursor(s: *Surface, shape: ui.Context.Cursor) void {
         const d = s.disp;
         if (d.pointer_focus != s) return;
-        if (d.cursor_device) |dev| if (shape != d.cursor_shape) {
-            c.wp_cursor_shape_device_v1_set_shape(dev, d.enter_serial, shape);
-            d.cursor_shape = shape;
+        if (d.cursor_device) |dev| if (@intFromEnum(shape) != d.cursor_shape) {
+            c.wp_cursor_shape_device_v1_set_shape(dev, d.enter_serial, @intFromEnum(shape));
+            d.cursor_shape = @intFromEnum(shape);
         };
     }
 
@@ -952,10 +952,10 @@ pub const Display = struct {
         // The file manager's own drags take their action from the keys.
         const reply = d.keysAction(f(s.handler.ctx, ev));
         if (d.manual_drag) s.setCursor(switch (reply) {
-            .none => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP,
-            .copy => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY,
-            .move => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE,
-            .link => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALIAS,
+            .none => .no_drop,
+            .copy => .copy,
+            .move => .move,
+            .link => .alias,
         });
         if (d.dnd_offer) |o| if (d.dnd_focus == s) {
             const mime: ?[*:0]const u8 = if (reply != .none) "text/uri-list" else null;
@@ -972,7 +972,7 @@ pub const Display = struct {
         if (d.manual_drag) {
             if (d.pointer_focus) |s| {
                 d.dndTo(s, .leave);
-                s.setCursor(c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+                s.setCursor(.default);
             }
         }
         if (d.drag_source) |s| s.destroy();
@@ -1107,7 +1107,7 @@ pub const Display = struct {
         d.pointer_x = fixed(d.pointer_focus, x);
         d.pointer_y = fixed(d.pointer_focus, y);
         const s = d.pointer_focus orelse return;
-        s.setCursor(c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        s.setCursor(.default);
         if (d.manual_drag) return d.dndTo(s, .{ .enter = .{ .x = d.pointer_x, .y = d.pointer_y } });
         d.send(s, .{ .motion = .{ .x = d.pointer_x, .y = d.pointer_y } });
     }
@@ -1147,7 +1147,7 @@ pub const Display = struct {
             } else {
                 if (d.pointer_focus) |s| {
                     d.dndTo(s, .{ .drop = .{ .x = d.pointer_x, .y = d.pointer_y, .uris = null, .action = d.dropAction() } });
-                    s.setCursor(c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+                    s.setCursor(.default);
                 }
                 d.dragEnded();
                 return;

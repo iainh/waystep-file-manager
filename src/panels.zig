@@ -239,6 +239,7 @@ pub const Panel = struct {
         u.begin(e, null);
         p.build() catch |err| std.log.err("handling input: {t}", .{err});
         u.end();
+        p.showCursor();
         if (u.changed or e != .motion) {
             u.changed = false;
             if (p.surface) |s| s.redraw();
@@ -253,7 +254,16 @@ pub const Panel = struct {
         p.ui.begin(.none, paint_.surface());
         p.build() catch |err| std.log.err("drawing a panel: {t}", .{err});
         p.ui.end();
+        p.showCursor();
         if (p.ui.overlay(paint_.surface())) |r| paint_.flush(r);
+    }
+
+    /// The shape the toolkit asks for, unless a drag shows its own. The
+    /// display sends it only when it changes.
+    fn showCursor(p: *Panel) void {
+        const s = p.surface orelse return;
+        if (s.disp.dragging) return;
+        s.setCursor(p.ui.cursor);
     }
 
     /// Return chooses the default button, Escape the cancelling one.
