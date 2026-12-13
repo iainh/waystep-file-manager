@@ -164,14 +164,17 @@ pub const Icons = struct {
         return idx;
     }
 
-    /// Icon `name` at `px` device pixels square, cached; null when no
-    /// theme has it. The image belongs to the cache.
+    /// Icon `name`, or the picture at `name` when it is an absolute path,
+    /// at `px` device pixels square, cached; null when no theme has it.
+    /// The image belongs to the cache.
     pub fn get(ic: *Icons, name: []const u8, px: u32) ?*raster.Image {
-        var kbuf: [256]u8 = undefined;
+        var kbuf: [std.fs.max_path_bytes + 16]u8 = undefined;
         const key = std.fmt.bufPrint(&kbuf, "{s}@{d}", .{ name, px }) catch return null;
         if (ic.cache.get(key)) |v| return v;
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-        const img: ?*raster.Image = if (ic.find(name, px, &pbuf)) |path| loadFile(path, px) else null;
+        const img: ?*raster.Image = if (std.fs.path.isAbsolute(name))
+            loadFile(name, px)
+        else if (ic.find(name, px, &pbuf)) |path| loadFile(path, px) else null;
         const k = ic.arena.allocator().dupe(u8, key) catch return img;
         ic.cache.put(ic.arena.allocator(), k, img) catch {};
         return img;
@@ -412,6 +415,40 @@ pub fn iniValue(data: []const u8, group: []const u8, key: []const u8) ?[]const u
     return null;
 }
 
+/// `data` with `key` in `group` set to `value`, or removed when `value`
+/// is null, keeping every other line; the group is added when missing.
+pub fn withIniValue(a: std.mem.Allocator, data: []const u8, group: []const u8, key: []const u8, value: ?[]const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var in_group = false;
+    var seen_group = false;
+    var done = value == null;
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, data, "\n"), '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len > 0 and line[0] == '[') {
+            if (in_group and !done) {
+                try out.print(a, "{s}={s}\n", .{ key, value.? });
+                done = true;
+            }
+            in_group = std.mem.eql(u8, std.mem.trim(u8, line, "[]"), group);
+            seen_group = seen_group or in_group;
+        } else if (in_group) if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
+            if (std.mem.eql(u8, std.mem.trim(u8, line[0..eq], " "), key)) {
+                if (value) |v| try out.print(a, "{s}={s}\n", .{ key, v });
+                done = true;
+                continue;
+            }
+        };
+        if (raw.len > 0 or out.items.len > 0) try out.print(a, "{s}\n", .{raw});
+    }
+    if (!done) {
+        if (!seen_group) try out.print(a, "{s}[{s}]\n", .{ if (out.items.len > 0) "\n" else "", group });
+        try out.print(a, "{s}={s}\n", .{ key, value.? });
+    }
+    return out.toOwnedSlice(a);
+}
+
 test "size distance" {
     const fixed: SubDir = .{ .path = "", .size = 32, .min = 32, .max = 32, .threshold = 2, .scale = 1, .kind = .fixed };
     try std.testing.expectEqual(@as(u32, 16), fixed.distance(48));
@@ -426,6 +463,28 @@ test "size distance" {
 test "ini values" {
     try std.testing.expectEqualStrings("breeze", iniValue("[Settings]\ngtk-theme-name=x\ngtk-icon-theme-name = breeze\n", "Settings", "gtk-icon-theme-name").?);
     try std.testing.expect(iniValue("[Other]\nTheme=x\n", "Icons", "Theme") == null);
+}
+
+test "ini values set and removed" {
+    const a = std.testing.allocator;
+    // Dolphin's view settings stay; only [Desktop Entry]'s Icon changes.
+    const dolphin = "[Dolphin]\nIcon=not-this\nViewMode=1\n\n[Desktop Entry]\nIcon=folder-red\nComment=x\n";
+    const set = try withIniValue(a, dolphin, "Desktop Entry", "Icon", "/p/a.png");
+    defer a.free(set);
+    try std.testing.expectEqualStrings("[Dolphin]\nIcon=not-this\nViewMode=1\n\n[Desktop Entry]\nIcon=/p/a.png\nComment=x\n", set);
+    const removed = try withIniValue(a, dolphin, "Desktop Entry", "Icon", null);
+    defer a.free(removed);
+    try std.testing.expectEqualStrings("[Dolphin]\nIcon=not-this\nViewMode=1\n\n[Desktop Entry]\nComment=x\n", removed);
+    // The group added after the others, or the key at its end.
+    const added = try withIniValue(a, "[Dolphin]\nViewMode=1\n", "Desktop Entry", "Icon", "folder-blue");
+    defer a.free(added);
+    try std.testing.expectEqualStrings("[Dolphin]\nViewMode=1\n\n[Desktop Entry]\nIcon=folder-blue\n", added);
+    const appended = try withIniValue(a, "[Desktop Entry]\nComment=x\n[Dolphin]\nViewMode=1\n", "Desktop Entry", "Icon", "f");
+    defer a.free(appended);
+    try std.testing.expectEqualStrings("[Desktop Entry]\nComment=x\nIcon=f\n[Dolphin]\nViewMode=1\n", appended);
+    const fresh = try withIniValue(a, "", "Desktop Entry", "Icon", "f");
+    defer a.free(fresh);
+    try std.testing.expectEqualStrings("[Desktop Entry]\nIcon=f\n", fresh);
 }
 
 test "scaling keeps transparency" {

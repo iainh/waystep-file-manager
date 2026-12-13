@@ -83,6 +83,10 @@ const Info = struct {
     app_choice: usize = 0,
     link_target: ?[]const u8 = null,
     free: ?[2]u64 = null,
+    /// Where a folder's icon is, which takes a picture dropped on it as
+    /// the folder's icon, and whether a drag is over it.
+    icon_rect: Rect = .{},
+    drop_over: bool = false,
 };
 
 const Job = struct {
@@ -153,6 +157,7 @@ pub const Panel = struct {
             .paint = paint,
             .input = input,
             .close = onClose,
+            .dnd = onDnd,
         }, title, "waystep-file-manager", p.width, p.height) catch null;
         if (p.surface) |s| s.setMinSize(p.width, p.height);
     }
@@ -431,11 +436,14 @@ pub const Panel = struct {
             };
         }
         const foot = try buttonRow(&l);
+        const custom = is_dir and app.customIcon(in.path) != null;
+        const revert = if (custom) try l.button(foot, "Revert Icon", .{ .min_width = 80 }) else null;
         const open = try l.button(foot, "Open", .{ .min_width = 80 });
         if (p.measured(&l)) return;
         l.solve();
 
-        u.image(in.icon, l.rect(head.icon));
+        in.icon_rect = l.rect(head.icon);
+        u.image(if (in.drop_over) app.shaded(in.icon, true) else in.icon, in.icon_rect);
         u.label(l.rect(head.title), if (name.len == 0) "/" else name, .{ .font = u.theme.title });
         u.label(l.rect(head.sub.?), p.kind(), .{ .color = pal.dark_gray });
         paintRule(u, l.rect(head.rule));
@@ -461,7 +469,52 @@ pub const Panel = struct {
                 app.apps.setDefault(in.mime, in.app_ids[in.app_choice]);
             }
         }
+        if (revert) |r| if (u.button(Id.of("revert", 0), l.rect(r), "Revert Icon", .{})) p.setFolderIcon(null);
         if (u.button(Id.of("open", 0), l.rect(open), "Open", .{})) app.openPath(in.path);
+    }
+
+    /// A folder's Get Info takes a picture dropped on its icon as the
+    /// folder's icon.
+    fn onDnd(ctx: *anyopaque, ev: display.Dnd) display.DndReply {
+        const p: *Panel = @ptrCast(@alignCast(ctx));
+        if (p.data != .info or (p.data.info.st.st_mode & c.S_IFMT) != c.S_IFDIR) return .none;
+        const in = &p.data.info;
+        const at: ?[2]i32 = switch (ev) {
+            .enter => |e| .{ e.x, e.y },
+            .motion => |e| .{ e.x, e.y },
+            .drop => |d| .{ d.x, d.y },
+            .leave => null,
+        };
+        const over = if (at) |pt| in.icon_rect.contains(.{ .x = pt[0], .y = pt[1] }) else false;
+        const was = in.drop_over;
+        in.drop_over = over and ev != .drop;
+        if (in.drop_over != was) if (p.surface) |s| s.redraw();
+        if (!over) return .none;
+        if (ev != .drop) return .link;
+        var parsed: std.ArrayList([:0]u8) = .empty;
+        defer {
+            for (parsed.items) |x| gpa.free(x);
+            parsed.deinit(gpa);
+        }
+        const pic: [:0]const u8 = if (p.app.drag) |d| (if (d.paths.items.len > 0) d.paths.items[0] else return .none) else blk: {
+            parsed = ops.parseUriList(ev.drop.uris orelse return .none);
+            break :blk if (parsed.items.len > 0) parsed.items[0] else return .none;
+        };
+        if (!std.mem.startsWith(u8, p.app.typeOf(pic), "image/")) {
+            var mb: [600]u8 = undefined;
+            p.app.alert("Not a Picture", std.fmt.bufPrint(&mb, "\u{201c}{s}\u{201d} is not a picture, so it cannot be the folder\u{2019}s icon.", .{std.fs.path.basename(pic)}) catch "Only a picture can be a folder\u{2019}s icon.");
+            return .none;
+        }
+        p.setFolderIcon(pic);
+        return ev.drop.action;
+    }
+
+    fn setFolderIcon(p: *Panel, icon: ?[]const u8) void {
+        const in = &p.data.info;
+        p.app.setFolderIcon(in.path, icon);
+        in.icon.release();
+        in.icon = p.app.folderIcon(in.path, 96).retain();
+        if (p.surface) |s| s.redraw();
     }
 
     fn kind(p: *Panel) []const u8 {

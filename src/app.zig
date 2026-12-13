@@ -110,6 +110,9 @@ pub const App = struct {
     sprung: std.ArrayList(*FolderWindow) = .empty,
     /// The XDG user directories and their icons.
     special: std.ArrayList(Special) = .empty,
+    /// Folders' own icons from their .directory files, by path (both
+    /// owned); null for a folder without one. Read again after a reload.
+    folder_icons: std.StringHashMapUnmanaged(?[]u8) = .empty,
     templates: ?[]const u8 = null,
     /// The Trash's files folder, which its window shows.
     trash_files: [:0]u8,
@@ -433,10 +436,73 @@ pub const App = struct {
         if (std.mem.eql(u8, path, app.trash_files)) {
             if (app.icons.get(if (app.trash.isEmpty()) "user-trash" else "user-trash-full", px)) |img| return img;
         }
+        if (app.customIcon(path)) |n| if (app.icons.get(n, px)) |img| return img;
         for (app.special.items) |s| if (std.mem.eql(u8, s.path, path)) {
             if (app.icons.get(s.icon, px)) |img| return img;
         };
         return app.icons.get("folder", px) orelse app.icons.forMime(&app.db, mime_mod.directory, px);
+    }
+
+    /// The icon the folder at `path` was given, as Dolphin keeps it: the
+    /// Icon key of its .directory file, an icon name or a picture's path.
+    pub fn customIcon(app: *App, path: []const u8) ?[]const u8 {
+        if (app.folder_icons.get(path)) |v| return v;
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const file = std.fmt.bufPrint(&pb, "{s}/.directory", .{path}) catch return null;
+        const icon: ?[]u8 = blk: {
+            const data = std.Io.Dir.cwd().readFileAlloc(app.io, file, gpa, .limited(1 << 16)) catch break :blk null;
+            defer gpa.free(data);
+            const v = icons_mod.iniValue(data, "Desktop Entry", "Icon") orelse break :blk null;
+            if (v.len == 0) break :blk null;
+            break :blk gpa.dupe(u8, v) catch null;
+        };
+        const key = gpa.dupe(u8, path) catch return icon;
+        app.folder_icons.put(gpa, key, icon) catch gpa.free(key);
+        return icon;
+    }
+
+    /// Forgets the folders' icons, so they are read again.
+    pub fn forgetFolderIcons(app: *App) void {
+        var it = app.folder_icons.iterator();
+        while (it.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            if (kv.value_ptr.*) |v| gpa.free(v);
+        }
+        app.folder_icons.clearRetainingCapacity();
+    }
+
+    /// Gives the folder at `path` the icon `icon` (null for its usual one)
+    /// in its .directory file, keeping what else the file holds, and
+    /// removing the file when nothing else is left. Says why it cannot.
+    pub fn setFolderIcon(app: *App, path: []const u8, icon: ?[]const u8) void {
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const file = std.fmt.bufPrintSentinel(&pb, "{s}/.directory", .{path}, 0) catch return;
+        const old = std.Io.Dir.cwd().readFileAlloc(app.io, file, gpa, .limited(1 << 16)) catch "";
+        defer if (old.len > 0) gpa.free(old);
+        const new = icons_mod.withIniValue(gpa, old, "Desktop Entry", "Icon", icon) catch return;
+        defer gpa.free(new);
+        // Only group headings left: the file has nothing to keep.
+        var lines = std.mem.tokenizeAny(u8, new, "\r\n");
+        const empty = while (lines.next()) |l| {
+            if (std.mem.indexOfScalar(u8, l, '=') != null) break false;
+        } else true;
+        const ok = if (empty)
+            c.unlink(file.ptr) == 0 or std.c._errno().* == @intFromEnum(std.c.E.NOENT)
+        else blk: {
+            const fd = c.open(file.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o644));
+            if (fd < 0) break :blk false;
+            const n = c.write(fd, new.ptr, new.len);
+            const err = std.c._errno().*;
+            _ = c.close(fd);
+            std.c._errno().* = err;
+            break :blk n == @as(isize, @intCast(new.len));
+        };
+        if (!ok) {
+            var mb: [600]u8 = undefined;
+            app.alert("Cannot Change Icon", std.fmt.bufPrint(&mb, "The icon of \u{201c}{s}\u{201d} cannot be changed: {s}.", .{ std.fs.path.basename(path), std.mem.span(c.strerror(std.c._errno().*)) }) catch "The icon cannot be changed.");
+        }
+        app.forgetFolderIcons();
+        app.redrawAll();
     }
 
     /// The icon of the file at `path` for a menu, 16 pixels at scale 2.

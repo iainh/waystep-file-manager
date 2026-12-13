@@ -328,6 +328,8 @@ pub const FolderWindow = struct {
         }
         w.folder.reload();
         w.folder.typeAll(&w.app.db);
+        // A .directory file may have changed an icon.
+        w.app.forgetFolderIcons();
         w.applyPlaces();
         w.drop_target = null;
         w.aimSpring(null);

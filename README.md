@@ -29,7 +29,9 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   Empty Trash. Copies and moves run on a worker thread with a progress
   panel that asks what to do when a name is taken.
 - **Get Info** shows size, dates, owner and permissions, which can be
-  changed, and the application that opens the file.
+  changed, and the application that opens the file. A picture dropped
+  on a folder's icon there becomes the folder's icon, kept in its
+  `.directory` file as Dolphin keeps it; Revert Icon puts it back.
 - **Disks window** (`--disks`): Home, the file system, mounted volumes
   (with Unmount) and the Trash.
 
