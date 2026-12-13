@@ -374,7 +374,19 @@ pub const App = struct {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const cfg = if (app.env.get("XDG_CONFIG_HOME")) |x| (if (x.len > 0) x else null) else null;
         const file = if (cfg) |x| std.fmt.bufPrint(&pb, "{s}/user-dirs.dirs", .{x}) catch return else std.fmt.bufPrint(&pb, "{s}/.config/user-dirs.dirs", .{app.home}) catch return;
-        const data = std.Io.Dir.cwd().readFileAlloc(app.io, file, gpa, .limited(1 << 16)) catch return;
+        const data = std.Io.Dir.cwd().readFileAlloc(app.io, file, gpa, .limited(1 << 16)) catch {
+            // Without the file, the folders Qt falls back to.
+            const defaults = [_]struct { []const u8, []const u8 }{
+                .{ "/Desktop", "user-desktop" },       .{ "/Downloads", "folder-download" },
+                .{ "/Documents", "folder-documents" }, .{ "/Music", "folder-music" },
+                .{ "/Pictures", "folder-pictures" },   .{ "/Videos", "folder-videos" },
+            };
+            for (defaults) |d| {
+                const full = std.mem.concat(gpa, u8, &.{ app.home, d[0] }) catch continue;
+                app.special.append(gpa, .{ .path = full, .icon = d[1] }) catch {};
+            }
+            return;
+        };
         defer gpa.free(data);
         const names = [_]struct { []const u8, []const u8 }{
             .{ "DESKTOP", "user-desktop" },       .{ "DOWNLOAD", "folder-download" },
