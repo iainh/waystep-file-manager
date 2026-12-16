@@ -4,8 +4,12 @@
     .fingerprint = 0xff946a0af37d827b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        // wstk, the WayStep Toolkit, built from its source tree.
-        .wstk = .{ .path = "../wstk" },
+        // wstk, the WayStep Toolkit. To build against a local checkout,
+        // run zig build --fork=../wstk.
+        .wstk = .{
+            .url = "git+https://github.com/iainh/wstk?ref=v0.1.0#d9db58e87ef4c015c513cfa2604791ce5e0843dc",
+            .hash = "wstk-0.1.0--GnrrV3nEwBA6ziUVJIMy3DOV_-pE6iZaVTa-e0IOSJl",
+        },
     },
     .paths = .{
         "build.zig",
