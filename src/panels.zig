@@ -12,7 +12,7 @@ const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
 const ui = toolkit.ui;
-const pal = ui.Palette.default;
+const pal = &@import("style.zig").palette;
 const raster = toolkit.raster;
 const display = toolkit.client;
 const Id = ui.Id;
@@ -123,6 +123,7 @@ pub const Panel = struct {
             .width = width,
             .height = 0,
         };
+        p.ui.theme.palette = pal.*;
         app.panels.append(gpa, p) catch {
             p.ui.deinit();
             gpa.destroy(p);
@@ -639,7 +640,7 @@ pub const Panel = struct {
             cv.fill(br, pal.white);
             const fw: i32 = @intFromFloat(@as(f64, @floatFromInt(br.w - 4)) * std.math.clamp(frac, 0, 1));
             cv.gradient(.{ .x = br.x + 2, .y = br.y + 2, .w = fw, .h = br.h - 4 }, pal.accent_top, pal.accent_bottom, .vertical);
-            ui.look.well(cv, &pal, br, false);
+            ui.look.well(cv, pal, br, false);
             corners.round(cv, pal.outline);
         }
         var sb: [128]u8 = undefined;

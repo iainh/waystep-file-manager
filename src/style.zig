@@ -7,6 +7,10 @@ const std = @import("std");
 const toolkit = @import("toolkit");
 const build_options = @import("build_options");
 const ui = toolkit.ui;
+
+/// What the windows, panels and menus are drawn in: the default palette
+/// with the user's accent colour, set at start.
+pub var palette: ui.Palette = .default;
 const font = toolkit.font;
 const raster = toolkit.raster;
 const proplist = toolkit.proplist;

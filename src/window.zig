@@ -13,7 +13,7 @@ const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
 const ui = toolkit.ui;
-const pal = ui.Palette.default;
+const pal = &@import("style.zig").palette;
 const raster = toolkit.raster;
 const font = toolkit.font;
 const display = toolkit.client;
@@ -825,12 +825,12 @@ pub const FolderWindow = struct {
         w.paintItems(frame, g);
         if (g.header) |h| w.paintHeader(frame, h);
         const vp = g.viewport;
-        if (g.vbar) |r| ui.paintScroller(cv, &pal, r, .vertical, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
+        if (g.vbar) |r| ui.paintScroller(cv, pal, r, .vertical, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
         w.paintStatus(frame, g);
         if (w.rename) |*r| {
             const fr = w.renameRect(g);
             r.field.rect = fr;
-            ui.look.textField(cv, &pal, &r.field, .{ .focused = true });
+            ui.look.textField(cv, pal, &r.field, .{ .focused = true });
         }
         return null;
     }
@@ -944,7 +944,7 @@ pub const FolderWindow = struct {
             const y0 = @min(b.y0, b.y1) + oy;
             const bw = @max(b.x0, b.x1) + ox - x0;
             const bh = @max(b.y0, b.y1) + oy - y0;
-            ui.look.selectionBand(cv, &pal, .{ .x = x0, .y = y0, .w = bw + 1, .h = bh + 1 });
+            ui.look.selectionBand(cv, pal, .{ .x = x0, .y = y0, .w = bw + 1, .h = bh + 1 });
         }
         if (w.drop_here and w.drop_target == null and w.ghost == null) {
             // A drop would go into this folder: outline the well.
@@ -1031,7 +1031,7 @@ pub const FolderWindow = struct {
             if (x + cw > h.x and x < h.x + h.w) {
                 // Cut off at the header's ends, its edges with it.
                 const v = frame.canvas().view(.{ .x = @max(x, h.x), .y = h.y, .w = @min(x + cw, h.x + h.w) - @max(x, h.x), .h = h.h });
-                ui.look.face(v, &pal, .{ .x = x - @max(x, h.x), .y = 0, .w = cw, .h = h.h }, if (w.sort.key == col.key) .pushed else .normal, .vertical);
+                ui.look.face(v, pal, .{ .x = x - @max(x, h.x), .y = 0, .w = cw, .h = h.h }, if (w.sort.key == col.key) .pushed else .normal, .vertical);
             }
             cv.text(fnt, .{ .x = x + 6, .y = h.y + @divTrunc(h.h - fh, 2) }, pal.black, col.title);
             if (w.sort.key == col.key) {
@@ -1056,7 +1056,7 @@ pub const FolderWindow = struct {
         // The path button: the folder's icon, opening its parents.
         const pb = g.path_button;
         const pushed = w.path_menu_open and app.menus.isOpen();
-        ui.look.buttonFace(cv, &pal, .{ .x = pb.x, .y = pb.y, .w = pb.w, .h = pb.h }, if (pushed) .pushed else .normal);
+        ui.look.buttonFace(cv, pal, .{ .x = pb.x, .y = pb.y, .w = pb.w, .h = pb.h }, if (pushed) .pushed else .normal);
         const isz: i32 = 16;
         const px: u32 = @intFromFloat(@ceil(16 * frame.scale));
         const icon = if (w.folder.disks) (app.icons.get("drive-harddisk", px) orelse app.folderIcon("/", px)) else app.folderIcon(w.folder.path, px);
@@ -1086,7 +1086,7 @@ pub const FolderWindow = struct {
         const tx1 = if (g.hbar) |r| r.x - 6 else st.x + st.w - 6;
         const tcv = cv.clipped(tx, st.y, tx1, st.y + st.h);
         tcv.text(sf, .{ .x = tx, .y = st.y + @divTrunc(st.h - fh, 2) }, pal.black, menu.fit(sf, text, tx1 - tx, &fb));
-        if (g.hbar) |r| ui.paintScroller(cv, &pal, r, .horizontal, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false), w.heldArrow(false));
+        if (g.hbar) |r| ui.paintScroller(cv, pal, r, .horizontal, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false), w.heldArrow(false));
     }
 
     /// The arrow held down on the vertical or the horizontal scroller.
