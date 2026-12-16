@@ -46,7 +46,7 @@ pub const Style = struct {
 
     /// The desktop's font as it is now.
     pub fn desktopFont(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) ui.FontConfig {
-        return fontConfig(io, env, home, confDir(env));
+        return fontConfig(io, env, home);
     }
 
     /// `cfg` is the font to lay out in: the desktop's at the display's
@@ -58,9 +58,8 @@ pub const Style = struct {
         s.retired = .empty;
         s.lib = try gpa.create(font.Library);
         s.lib.* = try font.Library.init(gpa, .{});
-        const conf = confDir(env);
         try s.makeFonts(cfg);
-        const look = loadTheme(io, env, home, conf) catch Look{ .theme = try Theme.initDefaults(gpa), .menu_style = .flat };
+        const look = loadTheme(io, env, home) catch Look{ .theme = try Theme.initDefaults(gpa), .menu_style = .flat };
         s.theme = look.theme;
         s.menu_one_texture = look.menu_style != .normal;
         s.menu_title_font = (s.lib.createFont(s.theme.menu_title_font) catch null) orelse s.fonts.bold.retain();
@@ -133,50 +132,35 @@ pub const Style = struct {
     }
 };
 
-/// WayStep's global defaults: $WAYSTEP_PKGCONFDIR, the build's, else
-/// /etc/waystep.
-fn confDir(env: *const std.process.Environ.Map) []const u8 {
-    if (env.get("WAYSTEP_PKGCONFDIR")) |d| return d;
-    if (toolkit.tools.common.exists(gpa, build_options.pkgconfdir)) return build_options.pkgconfdir;
-    return "/etc/waystep";
-}
+/// WayStep's settings, read as WayStep reads them, found once.
+var settings: ?toolkit.store.Store = null;
 
-fn dataDir(env: *const std.process.Environ.Map) []const u8 {
-    if (env.get("WAYSTEP_PKGDATADIR")) |d| return d;
-    if (toolkit.tools.common.exists(gpa, build_options.pkgdatadir)) return build_options.pkgdatadir;
-    return "/usr/share/waystep";
-}
-
-/// A key of a domain: the user's value, else the global one.
-fn readKey(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8, domain: []const u8, key: []const u8) ?*proplist.PropList {
-    const user = toolkit.xdg_paths.userDefaultsPath(gpa, env, home, domain) catch return null;
-    defer gpa.free(user);
-    const global = toolkit.xdg_paths.globalDefaultsPath(gpa, env, conf, domain) catch return null;
-    defer gpa.free(global);
-    for ([_][]const u8{ user, global }) |path| {
-        const d = proplist.parseFile(gpa, io, .cwd(), path, null) catch continue;
-        defer d.release();
-        if (!d.isDictionary()) continue;
-        if (d.getStr(key)) |v| return v.retain();
-    }
-    return null;
+fn store(io: std.Io, env: *const std.process.Environ.Map) *toolkit.store.Store {
+    if (settings == null) settings = .init(gpa, io, env, .{
+        .prog = "waystep-file-manager",
+        .version = build_options.version,
+        .pkgdatadir = build_options.pkgdatadir,
+        .pkgconfdir = build_options.pkgconfdir,
+    });
+    return &settings.?;
 }
 
 /// The desktop's font from GTK's settings, as GTK and Qt programs draw
 /// with; else WINGs' SystemFont, BoldSystemFont and DefaultFontSize from
 /// WMGLOBAL.
-fn fontConfig(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) ui.FontConfig {
+fn fontConfig(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) ui.FontConfig {
     if (toolkit.gtk_settings.fontConfig(gpa, io, env, home)) |g| return g;
+    const settings_store = store(io, env);
     var cfg: ui.FontConfig = .{};
-    if (readKey(io, env, home, conf, "WMGLOBAL", "SystemFont")) |v| {
+    if (settings_store.read("WMGLOBAL", "SystemFont")) |v| {
         defer v.release();
         if (v.getString()) |s| cfg.system_font = gpa.dupe(u8, s) catch cfg.system_font;
     }
-    if (readKey(io, env, home, conf, "WMGLOBAL", "BoldSystemFont")) |v| {
+    if (settings_store.read("WMGLOBAL", "BoldSystemFont")) |v| {
         defer v.release();
         if (v.getString()) |s| cfg.bold_system_font = gpa.dupe(u8, s) catch cfg.bold_system_font;
     }
-    if (readKey(io, env, home, conf, "WMGLOBAL", "DefaultFontSize")) |v| {
+    if (settings_store.read("WMGLOBAL", "DefaultFontSize")) |v| {
         defer v.release();
         if (v.getString()) |s| if (std.fmt.parseInt(i32, s, 10)) |n| {
             if (n > 0) cfg.default_font_size = n;
@@ -206,7 +190,8 @@ const Loader = struct {
 /// The WindowMaker domain's look.
 const Look = struct { theme: Theme, menu_style: toolkit.defaults.MenuStyle };
 
-fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, conf: []const u8) !Look {
+fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) !Look {
+    const conf = store(io, env).pkgconfdir;
     const user = try toolkit.xdg_paths.userDefaultsPath(gpa, env, home, "WindowMaker");
     defer gpa.free(user);
     const global = try toolkit.xdg_paths.globalDefaultsPath(gpa, env, conf, "WindowMaker");
@@ -214,7 +199,7 @@ fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, 
     var d = try toolkit.defaults.Defaults.load(gpa, io, .{
         .screen_width = 1920,
         .screen_height = 1080,
-        .pkgdatadir = dataDir(env),
+        .pkgdatadir = store(io, env).pkgdatadir,
         .warn = ignoreWarning,
     }, global, user);
     defer d.deinit();
