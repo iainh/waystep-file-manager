@@ -27,7 +27,7 @@ const Entry = folder_mod.Entry;
 const state_mod = @import("state.zig");
 const View = state_mod.View;
 const ops = @import("ops.zig");
-const menu = @import("menu.zig");
+const menu = toolkit.menu;
 const mime_mod = @import("mime.zig");
 const panels = @import("panels.zig");
 const grid_mod = @import("grid.zig");
@@ -908,7 +908,7 @@ pub const FolderWindow = struct {
             // The name.
             if (!renaming) {
                 var nb: [256]u8 = undefined;
-                const shown = menu.fit(fnt, e.name, lr.w - 4, &nb);
+                const shown = ui.fit(fnt, e.name, lr.w - 4, &nb);
                 const col = if (is_target) pal.white else if (e.cut) pal.dark_gray else pal.black;
                 if (w.state.view == .icons) {
                     // Each line centred under the icon.
@@ -995,7 +995,7 @@ pub const FolderWindow = struct {
             var buf: [256]u8 = undefined;
             const text = w.columnText(e, col.key, &buf);
             var fb: [256]u8 = undefined;
-            const shown = menu.fit(fnt, text, col.width - 12, &fb);
+            const shown = ui.fit(fnt, text, col.width - 12, &fb);
             const tx = if (col.key == .size) x + col.width - 8 - ui.textWidth(fnt, shown) else x + 6;
             cv.text(fnt, .{ .x = tx, .y = ty }, col_rgb, shown);
             x += col.width;
@@ -1085,7 +1085,7 @@ pub const FolderWindow = struct {
         // Without the scroller, the text may reach the window's edge.
         const tx1 = if (g.hbar) |r| r.x - 6 else st.x + st.w - 6;
         const tcv = cv.clipped(tx, st.y, tx1, st.y + st.h);
-        tcv.text(sf, .{ .x = tx, .y = st.y + @divTrunc(st.h - fh, 2) }, pal.black, menu.fit(sf, text, tx1 - tx, &fb));
+        tcv.text(sf, .{ .x = tx, .y = st.y + @divTrunc(st.h - fh, 2) }, pal.black, ui.fit(sf, text, tx1 - tx, &fb));
         if (g.hbar) |r| ui.paintScroller(cv, pal, r, .horizontal, w.scroll_x - w.minScroll(false), g.viewport.w, w.extent_w - w.minScroll(false), w.heldArrow(false));
     }
 
@@ -1795,13 +1795,13 @@ pub const FolderWindow = struct {
     // ---- commands ----
 
     fn target(w: *FolderWindow) menu.Target {
-        return .{ .ctx = w, .run = runCmd };
+        return .{ .ctx = w, .choose = runCmd };
     }
 
-    fn runCmd(ctx: *anyopaque, c_: u32, arg: ?[]const u8) void {
+    fn runCmd(ctx: *anyopaque, id: usize, arg: ?[]const u8) void {
         const w: *FolderWindow = @ptrCast(@alignCast(ctx));
         if (!w.app.windowAlive(w)) return;
-        w.run(c_, arg);
+        w.run(@intCast(id), arg);
     }
 
     pub fn run(w: *FolderWindow, c_: u32, arg: ?[]const u8) void {
@@ -1978,7 +1978,7 @@ pub const FolderWindow = struct {
         const n = f.selectedCount();
         const sole = w.soleSelected();
         const trash = w.isTrash();
-        items.append(a, .{ .label = "Open", .key = "Ctrl+O", .cmd = cmd(.open) }) catch {};
+        items.append(a, .{ .label = "Open", .key = "Ctrl+O", .id = cmd(.open) }) catch {};
         if (sole) |e| if (!e.isDir() and e.target == null and !trash) {
             const m = e.mime orelse mime_mod.unknown;
             const list = app.apps.forMime(&app.db, m);
@@ -1987,8 +1987,8 @@ pub const FolderWindow = struct {
             var defaults: std.ArrayList(menu.Item) = .empty;
             for (list, 0..) |ap, i| {
                 const icon = if (ap.icon) |nm| app.appIcon(nm) else null;
-                with.append(a, .{ .label = ap.name, .cmd = cmd(.open_with), .arg = ap.id, .icon = icon, .key = if (i == 0) "Default" else null }) catch {};
-                defaults.append(a, .{ .label = ap.name, .cmd = cmd(.set_default), .arg = ap.id, .icon = icon, .check = i == 0 }) catch {};
+                with.append(a, .{ .label = ap.name, .id = cmd(.open_with), .arg = ap.id, .icon = icon, .key = if (i == 0) "Default" else null }) catch {};
+                defaults.append(a, .{ .label = ap.name, .id = cmd(.set_default), .arg = ap.id, .icon = icon, .check = i == 0 }) catch {};
             }
             with.append(a, .{ .label = "Other", .sub = app.otherApps(a) }) catch {};
             with.append(a, .{ .label = "Make Default", .sub = defaults.items, .enabled = defaults.items.len > 0 }) catch {};
@@ -1999,28 +1999,29 @@ pub const FolderWindow = struct {
             const p = a.dupe(u8, e.path(f, &pb)) catch "";
             items.append(a, .{ .label = "Contents", .nav = p }) catch {};
         };
-        items.append(a, .{ .label = "Get Info", .key = "Ctrl+I", .cmd = cmd(.get_info) }) catch {};
+        items.append(a, .{ .label = "Get Info", .key = "Ctrl+I", .id = cmd(.get_info) }) catch {};
         if (f.disks) {
-            if (sole) |e| if (e.device != null) items.append(a, .{ .label = "Unmount", .cmd = cmd(.unmount) }) catch {};
-            if (sole) |e| if (std.mem.eql(u8, e.name, "Trash")) items.append(a, .{ .label = "Empty Trash", .cmd = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
+            if (sole) |e| if (e.device != null) items.append(a, .{ .label = "Unmount", .id = cmd(.unmount) }) catch {};
+            if (sole) |e| if (std.mem.eql(u8, e.name, "Trash")) items.append(a, .{ .label = "Empty Trash", .id = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
         } else if (trash) {
-            items.append(a, .{ .label = "Restore", .cmd = cmd(.restore) }) catch {};
-            items.append(a, .{ .label = "Delete", .key = "Delete", .cmd = cmd(.delete) }) catch {};
+            items.append(a, .{ .label = "Restore", .id = cmd(.restore) }) catch {};
+            items.append(a, .{ .label = "Delete", .key = "Delete", .id = cmd(.delete) }) catch {};
         } else {
-            items.append(a, .{ .label = "Rename", .key = "F2", .cmd = cmd(.rename), .enabled = n == 1 }) catch {};
-            items.append(a, .{ .label = "Duplicate", .key = "Ctrl+D", .cmd = cmd(.duplicate) }) catch {};
-            items.append(a, .{ .label = "Make Link", .key = "Ctrl+L", .cmd = cmd(.make_link) }) catch {};
-            items.append(a, .{ .label = "Cut", .key = "Ctrl+X", .cmd = cmd(.cut) }) catch {};
-            items.append(a, .{ .label = "Copy", .key = "Ctrl+C", .cmd = cmd(.copy) }) catch {};
+            items.append(a, .{ .label = "Rename", .key = "F2", .id = cmd(.rename), .enabled = n == 1 }) catch {};
+            items.append(a, .{ .label = "Duplicate", .key = "Ctrl+D", .id = cmd(.duplicate) }) catch {};
+            items.append(a, .{ .label = "Make Link", .key = "Ctrl+L", .id = cmd(.make_link) }) catch {};
+            items.append(a, .{ .label = "Cut", .key = "Ctrl+X", .id = cmd(.cut) }) catch {};
+            items.append(a, .{ .label = "Copy", .key = "Ctrl+C", .id = cmd(.copy) }) catch {};
             if (sole) |e| if (e.isDir()) {
                 var pb: [std.fs.max_path_bytes]u8 = undefined;
-                items.append(a, .{ .label = "Paste Into", .cmd = cmd(.paste_into), .arg = a.dupe(u8, e.path(f, &pb)) catch "", .enabled = app.canPaste() }) catch {};
+                items.append(a, .{ .label = "Paste Into", .id = cmd(.paste_into), .arg = a.dupe(u8, e.path(f, &pb)) catch "", .enabled = app.canPaste() }) catch {};
             };
-            items.append(a, .{ .label = "Move to Trash", .key = "Delete", .cmd = cmd(.trash) }) catch {};
+            items.append(a, .{ .label = "Move to Trash", .key = "Delete", .id = cmd(.trash) }) catch {};
         }
         var tb: [64]u8 = undefined;
         const heading: []const u8 = if (sole) |e| a.dupe(u8, e.name) catch "" else std.fmt.bufPrint(&tb, "{d} Items", .{n}) catch "";
-        app.menus.open(w.surface, x, y, a.dupe(u8, heading) catch heading, items.items, w.target());
+        items.insert(a, 0, .{ .label = a.dupe(u8, heading) catch heading, .group = true }) catch {};
+        app.menus.open(w.surface, .{ .anchor = .{ x, y, 1, 1 } }, items.items, 0, null, w.target());
     }
 
     /// The window's own menu, NeXT style: what to make, how to show the
@@ -2034,48 +2035,49 @@ pub const FolderWindow = struct {
         var items: std.ArrayList(menu.Item) = .empty;
         const plain = !f.disks and !w.isTrash();
         if (plain) {
-            items.append(a, .{ .label = "New Folder", .key = "Ctrl+N", .cmd = cmd(.new_folder) }) catch {};
+            items.append(a, .{ .label = "New Folder", .key = "Ctrl+N", .id = cmd(.new_folder) }) catch {};
             if (app.templates) |t| items.append(a, .{ .label = "New from Template", .sub = templateItems(app, a, t) }) catch {};
-            items.append(a, .{ .label = "Paste", .key = "Ctrl+V", .cmd = cmd(.paste), .enabled = app.canPaste() }) catch {};
+            items.append(a, .{ .label = "Paste", .key = "Ctrl+V", .id = cmd(.paste), .enabled = app.canPaste() }) catch {};
         }
-        if (w.isTrash()) items.append(a, .{ .label = "Empty Trash", .cmd = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
-        items.append(a, .{ .label = "Select All", .key = "Ctrl+A", .cmd = cmd(.select_all) }) catch {};
+        if (w.isTrash()) items.append(a, .{ .label = "Empty Trash", .id = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
+        items.append(a, .{ .label = "Select All", .key = "Ctrl+A", .id = cmd(.select_all) }) catch {};
         const views = a.dupe(menu.Item, &.{
-            .{ .label = "Icons", .key = "Ctrl+1", .cmd = cmd(.view_icons), .check = v == .icons },
-            .{ .label = "Mini Icons", .key = "Ctrl+2", .cmd = cmd(.view_mini), .check = v == .mini },
-            .{ .label = "List", .key = "Ctrl+3", .cmd = cmd(.view_list), .check = v == .list },
+            .{ .label = "Icons", .key = "Ctrl+1", .id = cmd(.view_icons), .check = v == .icons },
+            .{ .label = "Mini Icons", .key = "Ctrl+2", .id = cmd(.view_mini), .check = v == .mini },
+            .{ .label = "List", .key = "Ctrl+3", .id = cmd(.view_list), .check = v == .list },
         }) catch &.{};
         items.append(a, .{ .label = "View", .sub = views }) catch {};
         if (!f.disks) {
             const k = w.sort.key;
             const sorts = a.dupe(menu.Item, &.{
-                .{ .label = "Name", .cmd = cmd(.sort_name), .check = k == .name },
-                .{ .label = "Size", .cmd = cmd(.sort_size), .check = k == .size },
-                .{ .label = "Modified", .cmd = cmd(.sort_modified), .check = k == .modified },
-                .{ .label = "Kind", .cmd = cmd(.sort_kind), .check = k == .kind },
-                .{ .label = "Reverse Order", .cmd = cmd(.sort_reverse), .check = w.sort.descending },
+                .{ .label = "Name", .id = cmd(.sort_name), .check = k == .name },
+                .{ .label = "Size", .id = cmd(.sort_size), .check = k == .size },
+                .{ .label = "Modified", .id = cmd(.sort_modified), .check = k == .modified },
+                .{ .label = "Kind", .id = cmd(.sort_kind), .check = k == .kind },
+                .{ .label = "Reverse Order", .id = cmd(.sort_reverse), .check = w.sort.descending },
             }) catch &.{};
             items.append(a, .{ .label = "Arrange By", .sub = sorts }) catch {};
-            items.append(a, .{ .label = "Show Hidden Files", .key = "Ctrl+H", .cmd = cmd(.toggle_hidden), .check = f.show_hidden }) catch {};
+            items.append(a, .{ .label = "Show Hidden Files", .key = "Ctrl+H", .id = cmd(.toggle_hidden), .check = f.show_hidden }) catch {};
         }
         if (v != .list) {
-            items.append(a, .{ .label = "Clean Up", .key = "Ctrl+K", .cmd = cmd(.clean_up) }) catch {};
-            items.append(a, .{ .label = "Keep Aligned", .cmd = cmd(.keep_aligned), .check = w.state.aligned }) catch {};
+            items.append(a, .{ .label = "Clean Up", .key = "Ctrl+K", .id = cmd(.clean_up) }) catch {};
+            items.append(a, .{ .label = "Keep Aligned", .id = cmd(.keep_aligned), .check = w.state.aligned }) catch {};
         }
-        if (!f.disks) items.append(a, .{ .label = "Folder Info", .cmd = cmd(.folder_info) }) catch {};
+        if (!f.disks) items.append(a, .{ .label = "Folder Info", .id = cmd(.folder_info) }) catch {};
         const go = a.dupe(menu.Item, &.{
-            .{ .label = "Disks", .cmd = cmd(.open_disks) },
-            .{ .label = "Home", .cmd = cmd(.open_path), .arg = app.home, .nav = app.home },
-            .{ .label = "File System", .cmd = cmd(.open_path), .arg = "/", .nav = "/" },
-            .{ .label = "Trash", .cmd = cmd(.open_path), .arg = app.trash_files },
+            .{ .label = "Disks", .id = cmd(.open_disks) },
+            .{ .label = "Home", .id = cmd(.open_path), .arg = app.home, .nav = app.home },
+            .{ .label = "File System", .id = cmd(.open_path), .arg = "/", .nav = "/" },
+            .{ .label = "Trash", .id = cmd(.open_path), .arg = app.trash_files },
         }) catch &.{};
         items.append(a, .{ .label = "Go", .sub = go }) catch {};
-        if (!f.disks) items.append(a, .{ .label = "Open Parent", .key = "Ctrl+Up", .cmd = cmd(.open_parent) }) catch {};
-        items.append(a, .{ .label = "Open Terminal Here", .key = "Ctrl+R", .cmd = cmd(.terminal) }) catch {};
-        items.append(a, .{ .label = "Close", .key = "Ctrl+W", .cmd = cmd(.close) }) catch {};
-        items.append(a, .{ .label = "Quit", .key = "Ctrl+Q", .cmd = cmd(.quit) }) catch {};
+        if (!f.disks) items.append(a, .{ .label = "Open Parent", .key = "Ctrl+Up", .id = cmd(.open_parent) }) catch {};
+        items.append(a, .{ .label = "Open Terminal Here", .key = "Ctrl+R", .id = cmd(.terminal) }) catch {};
+        items.append(a, .{ .label = "Close", .key = "Ctrl+W", .id = cmd(.close) }) catch {};
+        items.append(a, .{ .label = "Quit", .key = "Ctrl+Q", .id = cmd(.quit) }) catch {};
         var tb: [256]u8 = undefined;
-        app.menus.open(w.surface, x, y, a.dupe(u8, w.title(&tb)) catch "Folder", items.items, w.target());
+        items.insert(a, 0, .{ .label = a.dupe(u8, w.title(&tb)) catch "Folder", .group = true }) catch {};
+        app.menus.open(w.surface, .{ .anchor = .{ x, y, 1, 1 } }, items.items, 0, null, w.target());
     }
 
     /// The menu under the path button: the folder's parents, each
@@ -2090,15 +2092,14 @@ pub const FolderWindow = struct {
             while (true) {
                 const label = if (std.mem.eql(u8, p, "/")) "File System" else if (std.mem.eql(u8, p, app.home)) "Home" else std.fs.path.basename(p);
                 const pz = a.dupe(u8, p) catch break;
-                items.append(a, .{ .label = label, .cmd = cmd(.open_path), .arg = pz, .nav = pz, .icon = app.folderIcon(p, 32) }) catch {};
+                items.append(a, .{ .label = label, .id = cmd(.open_path), .arg = pz, .nav = pz, .icon = app.folderIcon(p, 32) }) catch {};
                 p = std.fs.path.dirname(p) orelse break;
             }
         }
-        items.append(a, .{ .label = "Disks", .cmd = cmd(.open_disks), .icon = app.icons.get("drive-harddisk", 32) }) catch {};
+        items.append(a, .{ .label = "Disks", .id = cmd(.open_disks), .icon = app.icons.get("drive-harddisk", 32) }) catch {};
         w.path_menu_open = true;
         const pb = g.path_button;
-        var tb: [256]u8 = undefined;
-        app.menus.open(w.surface, pb.x, pb.y + pb.h, a.dupe(u8, w.title(&tb)) catch null, items.items, w.target());
+        app.menus.open(w.surface, .{ .anchor = .{ pb.x, pb.y + pb.h, pb.w, 1 } }, items.items, pb.w, null, w.target());
     }
 };
 
@@ -2114,7 +2115,7 @@ fn templateItems(app: *App, a: std.mem.Allocator, dir: []const u8) []const menu.
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const full = a.dupeSentinel(u8, ops.join(&pb, dir, name), 0) catch continue;
         const m = app.db.byName(name) orelse mime_mod.plain;
-        items.append(a, .{ .label = a.dupe(u8, name) catch continue, .cmd = cmd(.new_from_template), .arg = full, .icon = app.icons.forMime(&app.db, m, 32) }) catch {};
+        items.append(a, .{ .label = a.dupe(u8, name) catch continue, .id = cmd(.new_from_template), .arg = full, .icon = app.icons.forMime(&app.db, m, 32) }) catch {};
     }
     if (items.items.len == 0) items.append(a, .{ .label = "(no templates)", .enabled = false }) catch {};
     return items.items;

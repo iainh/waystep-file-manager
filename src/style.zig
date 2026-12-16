@@ -1,7 +1,6 @@
-//! The look the file manager shares with WayStep: the desktop's font from
-//! GTK's settings (else the WINGs system fonts from WMGLOBAL), and the menus' textures, colours and fonts from the
-//! WindowMaker domain, read as WayStep reads them (the user's file over
-//! the installed global one), so its menus look like WayStep's own.
+//! The look the file manager shares with the desktop: the desktop's font
+//! from GTK's settings (else the WINGs system fonts from WMGLOBAL, read as
+//! WayStep reads them), and the toolkit's palette with the user's accent.
 
 const std = @import("std");
 const toolkit = @import("toolkit");
@@ -12,9 +11,6 @@ const ui = toolkit.ui;
 /// with the user's accent colour, set at start.
 pub var palette: ui.Palette = .default;
 const font = toolkit.font;
-const raster = toolkit.raster;
-const proplist = toolkit.proplist;
-const Theme = toolkit.theme.Theme;
 
 const gpa = std.heap.c_allocator;
 
@@ -28,18 +24,8 @@ pub const Style = struct {
     config: ui.FontConfig,
     small_font: *ui.Font,
     big_font: *ui.Font,
-    theme: Theme,
-    menu_title_font: *ui.Font,
-    menu_font: *ui.Font,
-    /// MenuStyle: whether menus show one texture behind all their entries
-    /// (flat, single texture) instead of one per entry.
-    menu_one_texture: bool,
-    /// The highlight colour as a picture, to draw over a menu's texture,
-    /// which is a picture too.
-    highlight: ?*raster.Image,
-    /// Rendered menu textures by size, so menus do not render gradients
-    /// on every repaint.
-    textures: std.ArrayList(struct { w: u32, h: u32, title: bool, img: *raster.Image }) = .empty,
+    /// The toolkit's look for the menus.
+    theme: ui.Theme,
     /// Fonts replaced by a change to the desktop's font, kept for the
     /// panels and fields still drawing with them.
     retired: std.ArrayList(*ui.Font) = .empty,
@@ -51,7 +37,7 @@ pub const Style = struct {
 
     /// `cfg` is the font to lay out in: the desktop's at the display's
     /// zoom (`ui.FontConfig.atZoom`).
-    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, cfg: ui.FontConfig) !*Style {
+    pub fn init(cfg: ui.FontConfig) !*Style {
         toolkit.proplist.setCaseSensitive(false);
         const s = try gpa.create(Style);
         s.* = undefined;
@@ -59,13 +45,8 @@ pub const Style = struct {
         s.lib = try gpa.create(font.Library);
         s.lib.* = try font.Library.init(gpa, .{});
         try s.makeFonts(cfg);
-        const look = loadTheme(io, env, home) catch Look{ .theme = try Theme.initDefaults(gpa), .menu_style = .flat };
-        s.theme = look.theme;
-        s.menu_one_texture = look.menu_style != .normal;
-        s.menu_title_font = (s.lib.createFont(s.theme.menu_title_font) catch null) orelse s.fonts.bold.retain();
-        s.menu_font = (s.lib.createFont(s.theme.menu_text_font) catch null) orelse s.fonts.normal.retain();
-        s.textures = .empty;
-        s.highlight = null;
+        s.theme = try ui.Theme.init(s.lib, cfg);
+        s.theme.palette = palette;
         return s;
     }
 
@@ -89,6 +70,7 @@ pub const Style = struct {
             return e;
         };
         inline for (old) |f| s.retired.appendAssumeCapacity(f);
+        s.theme.setFonts(s.lib, cfg) catch {};
     }
 
     pub fn normal(s: *const Style) *ui.Font {
@@ -97,38 +79,6 @@ pub const Style = struct {
 
     pub fn bold(s: *const Style) *ui.Font {
         return s.fonts.bold;
-    }
-
-    /// The highlight colour as a 1x1 picture.
-    pub fn highlightImage(s: *Style) ?*raster.Image {
-        if (s.highlight) |img| return img;
-        const img = raster.Image.create(gpa, 1, 1, false) catch return null;
-        const col = rgb(s.theme.highlight_color);
-        raster.clearImage(img, raster.Color.rgb(col.r, col.g, col.b));
-        s.highlight = img;
-        return img;
-    }
-
-    /// The menu text or title texture rendered at w x h.
-    pub fn menuTexture(s: *Style, w: u32, h: u32, title: bool) ?*raster.Image {
-        if (w == 0 or h == 0) return null;
-        for (s.textures.items) |t| if (t.w == w and t.h == h and t.title == title) return t.img;
-        const tex = if (title) &s.theme.menu_title_texture else &s.theme.menu_text_texture;
-        const img = tex.render(gpa, w, h, if (title) .raised else .menu_entry) catch return null;
-        if (s.textures.items.len > 32) {
-            const old = s.textures.orderedRemove(0);
-            old.img.release();
-        }
-        s.textures.append(gpa, .{ .w = w, .h = h, .title = title, .img = img }) catch {
-            img.release();
-            return null;
-        };
-        return img;
-    }
-
-    pub fn rgb(col: toolkit.theme.Color) Rgb {
-        const c8 = col.rgb8();
-        return .{ .r = c8.red, .g = c8.green, .b = c8.blue };
     }
 };
 
@@ -167,58 +117,4 @@ fn fontConfig(io: std.Io, env: *const std.process.Environ.Map, home: []const u8)
         } else |_| {};
     }
     return cfg;
-}
-
-fn ignoreWarning(_: []const u8) void {}
-
-const Loader = struct {
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    home: []const u8,
-    paths: []const u8,
-
-    fn load(ctx: ?*anyopaque, alloc: std.mem.Allocator, file: []const u8) ?*raster.Image {
-        const l: *const Loader = @ptrCast(@alignCast(ctx));
-        const found = (toolkit.tools.common.findFile(gpa, l.env, l.home, l.paths, file) catch return null) orelse return null;
-        defer gpa.free(found);
-        const z = gpa.dupeSentinel(u8, found, 0) catch return null;
-        defer gpa.free(z);
-        return raster.loadImage(alloc, z, .{}) catch null;
-    }
-};
-
-/// The WindowMaker domain's look.
-const Look = struct { theme: Theme, menu_style: toolkit.defaults.MenuStyle };
-
-fn loadTheme(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) !Look {
-    const conf = store(io, env).pkgconfdir;
-    const user = try toolkit.xdg_paths.userDefaultsPath(gpa, env, home, "WindowMaker");
-    defer gpa.free(user);
-    const global = try toolkit.xdg_paths.globalDefaultsPath(gpa, env, conf, "WindowMaker");
-    defer gpa.free(global);
-    var d = try toolkit.defaults.Defaults.load(gpa, io, .{
-        .screen_width = 1920,
-        .screen_height = 1080,
-        .pkgdatadir = store(io, env).pkgdatadir,
-        .warn = ignoreWarning,
-    }, global, user);
-    defer d.deinit();
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    const ctx: toolkit.tools.common.Ctx = .{
-        .gpa = gpa,
-        .io = io,
-        .env = env,
-        .prog = "",
-        .out = &discard.writer,
-        .err = &discard.writer,
-        .pkgconfdir = conf,
-        .version = "",
-    };
-    const pp = if (d.dictionary) |dict| dict.getStr("PixmapPath") else null;
-    const paths = toolkit.tools.common.pixmapSearchPath(&ctx, pp) catch "";
-    var loader: Loader = .{ .io = io, .env = env, .home = home, .paths = paths };
-    return .{
-        .theme = try Theme.fromDefaults(gpa, &d, .{ .ctx = &loader, .load = Loader.load }),
-        .menu_style = d.enumeration("MenuStyle", toolkit.defaults.MenuStyle),
-    };
 }

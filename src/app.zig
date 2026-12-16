@@ -19,7 +19,7 @@ const Folder = folder_mod.Folder;
 const Entry = folder_mod.Entry;
 const state_mod = @import("state.zig");
 const ops = @import("ops.zig");
-const menu = @import("menu.zig");
+const menu = toolkit.menu;
 const thumbs_mod = toolkit.raster.thumbnails;
 const FolderWindow = @import("window.zig").FolderWindow;
 const panels = @import("panels.zig");
@@ -131,7 +131,7 @@ pub const App = struct {
         // larger font, the font making up the rest.
         const fonts = Style.desktopFont(io, env, home);
         disp.setZoom(fonts.zoom());
-        const style = try Style.init(io, env, home, fonts.atZoom(disp.zoom));
+        const style = try Style.init(fonts.atZoom(disp.zoom));
         const app = try gpa.create(App);
         const trash = ops.Trash.init(env, home);
         var tb: [std.fs.max_path_bytes]u8 = undefined;
@@ -146,7 +146,7 @@ pub const App = struct {
             .apps = .init(io, env, home),
             .states = .init(io, env, home),
             .trash = trash,
-            .menus = .init(style, disp),
+            .menus = .init(disp, &style.theme),
             .wake_fd = c.eventfd(0, c.EFD_CLOEXEC | c.EFD_NONBLOCK),
             .tick_fd = c.timerfd_create(c.CLOCK_MONOTONIC, c.TFD_CLOEXEC | c.TFD_NONBLOCK),
             .trash_files = try gpa.dupeSentinel(u8, trash.filesDir(&tb), 0),
@@ -579,13 +579,13 @@ pub const App = struct {
             const full = arena.dupeSentinel(u8, ops.join(&pb, path, f.name), 0) catch continue;
             items.append(arena, .{
                 .label = f.name,
-                .cmd = cmd(.open_path),
+                .id = cmd(.open_path),
                 .arg = full,
                 .nav = if (f.dir) full else null,
                 .icon = app.smallIcon(full, f.dir),
             }) catch {};
         }
-        if (found.items.len > limit) items.append(arena, .{ .label = "More\u{2026}", .cmd = cmd(.open_path), .arg = path }) catch {};
+        if (found.items.len > limit) items.append(arena, .{ .label = "More\u{2026}", .id = cmd(.open_path), .arg = path }) catch {};
         return items.items;
     }
 
@@ -600,7 +600,7 @@ pub const App = struct {
             var sub: std.ArrayList(menu.Item) = .empty;
             while (i < all.len and std.ascii.toUpper(all[i].name[0]) == letter) : (i += 1) {
                 const a = all[i];
-                sub.append(arena, .{ .label = a.name, .cmd = cmd(.open_with), .arg = a.id, .icon = if (a.icon) |n| app.appIcon(n) else null }) catch {};
+                sub.append(arena, .{ .label = a.name, .id = cmd(.open_with), .arg = a.id, .icon = if (a.icon) |n| app.appIcon(n) else null }) catch {};
             }
             const label = arena.dupe(u8, &.{letter}) catch continue;
             groups.append(arena, .{ .label = label, .sub = sub.items }) catch {};
