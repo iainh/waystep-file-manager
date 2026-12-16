@@ -635,10 +635,12 @@ pub const Panel = struct {
         if (u.painting()) {
             const cv = u.canvas();
             const br = l.rect(bar.?);
+            const corners: ui.look.Corners = .save(cv, br.x, br.y, br.w, br.h);
             cv.fill(br, pal.white);
             const fw: i32 = @intFromFloat(@as(f64, @floatFromInt(br.w - 4)) * std.math.clamp(frac, 0, 1));
             cv.gradient(.{ .x = br.x + 2, .y = br.y + 2, .w = fw, .h = br.h - 4 }, pal.accent_top, pal.accent_bottom, .vertical);
             ui.look.well(cv, &pal, br, false);
+            corners.round(cv, pal.outline);
         }
         var sb: [128]u8 = undefined;
         var s1: [32]u8 = undefined;
