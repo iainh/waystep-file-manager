@@ -1,46 +1,14 @@
-/* C headers for @import("c"), translated by build.zig. WayStep's toolkit
- * modules use the same module, so it has what they need too. */
-#define _GNU_SOURCE
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <time.h>
-#include <dirent.h>
-#include <pwd.h>
+/* C headers for @import("c"), translated by build.zig. The toolkit
+ * uses the same module; wstk-client.h has the headers it needs. */
+#include "wstk-client.h"
 #include <grp.h>
 #include <signal.h>
-#include <sys/mman.h>
-#include <sys/timerfd.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
-#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <pthread.h>
-#include <linux/input-event-codes.h>
-#include <wayland-client.h>
-#include <xkbcommon/xkbcommon.h>
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_LCD_FILTER_H
-#include FT_SYNTHESIS_H
-#include FT_GLYPH_H
-#include <fontconfig/fontconfig.h>
-#include <fontconfig/fcfreetype.h>
-#include <png.h>
-#include <jpeglib.h>
 #include <magic.h>
-#include "render/raster/codec.h"
 #include "image.h"
-#include "xdg-shell-client-protocol.h"
-#include "xdg-decoration-unstable-v1-client-protocol.h"
-#include "viewporter-client-protocol.h"
-#include "fractional-scale-v1-client-protocol.h"
-#include "cursor-shape-v1-client-protocol.h"
-#include "xdg-activation-v1-client-protocol.h"
