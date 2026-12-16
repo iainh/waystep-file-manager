@@ -6,6 +6,7 @@
 const std = @import("std");
 const c = @import("c");
 const build_options = @import("build_options");
+const toolkit = @import("toolkit");
 const app_mod = @import("app.zig");
 const ops = @import("ops.zig");
 const Folder = @import("folder.zig").Folder;
@@ -48,6 +49,7 @@ pub fn main(init: std.process.Init) u8 {
         }
     }
     if (app_mod.App.handOff(env, paths.items)) return 0;
+    toolkit.ui.scroller_arrows.* = .read(gpa, init.io, env);
     const app = app_mod.App.create(init.io, env, home) catch |e| {
         std.debug.print("waystep-file-manager: {t}\n", .{e});
         return 1;
