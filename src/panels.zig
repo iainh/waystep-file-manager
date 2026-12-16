@@ -219,32 +219,13 @@ pub const Panel = struct {
     fn input(ctx: *anyopaque, ev: display.Input) void {
         const p: *Panel = @ptrCast(@alignCast(ctx));
         const u = &p.ui;
-        const e: ui.Event = switch (ev) {
-            .motion => |m| blk: {
-                u.pointer = .{ .x = m.x, .y = m.y };
-                break :blk .motion;
-            },
-            .press => |m| blk: {
-                u.pointer = .{ .x = m.x, .y = m.y };
-                break :blk .{ .press = .{ .button = m.button, .time = m.time } };
-            },
-            .release => |m| blk: {
-                u.pointer = .{ .x = m.x, .y = m.y };
-                break :blk .{ .release = m.button };
-            },
-            .scroll => |m| .{ .scroll = m.steps },
-            .key => |k| blk: {
-                if (p.key(k.sym)) return;
-                break :blk .{ .key = .{ .key = .fromKeysym(k.sym, k.utf8), .mods = k.mods } };
-            },
-            else => return,
-        };
+        if (ev == .key and p.key(ev.key.sym)) return;
+        const e = display.uiEvent(u, ev) orelse return;
         u.begin(e, null);
         p.build() catch |err| std.log.err("handling input: {t}", .{err});
         u.end();
-        if (u.changed or e != .motion) {
+        if (p.surface) |s| s.redrawAfter(u, e) else {
             u.changed = false;
-            if (p.surface) |s| s.redraw();
         }
     }
 
