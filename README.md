@@ -55,7 +55,8 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
 
 ## Building
 
-Needs Zig 0.17, a WayStep checkout at `../waystep`, and the development
+Needs Zig 0.17, [wstk](https://github.com/iainh/wstk), the WayStep Toolkit, checked out at
+`../wstk`, and the development
 files for wayland-client, xkbcommon, freetype, fontconfig, libpng,
 libjpeg, libmagic, librsvg and gdk-pixbuf.
 

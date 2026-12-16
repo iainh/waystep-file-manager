@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// Libraries the file manager and WayStep's toolkit link (pkg-config).
+/// Libraries the file manager and wstk link (pkg-config).
 const system_libs = [_][]const u8{
     "wayland-client",
     "xkbcommon",
@@ -9,7 +9,7 @@ const system_libs = [_][]const u8{
     "libpng",
     "libjpeg",
     "libmagic",
-    // WayStep's image decoders (src/render/raster/codec.c).
+    // wstk's image decoders (src/render/raster/codec.c).
     "libtiff-4",
     "libwebp",
     // Icons and thumbnails, through src/image.c.
@@ -20,7 +20,7 @@ const system_libs = [_][]const u8{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const waystep = b.dependency("waystep", .{ .target = target, .optimize = optimize });
+    const wstk = b.dependency("wstk", .{ .target = target, .optimize = optimize });
 
     // WayStep's data and global defaults, read for the theme and fonts:
     // the same options as WayStep's build, so installing both with the
@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     tc.addIncludePath(proto_dir.getDirectory());
-    tc.addIncludePath(waystep.path("src"));
+    tc.addIncludePath(wstk.path("src"));
     tc.addIncludePath(b.path("src"));
     for (system_libs) |lib| tc.linkSystemLibrary(lib, .{});
     const c_mod = tc.createModule();
@@ -77,17 +77,14 @@ pub fn build(b: *std.Build) void {
     const build_options_mod = b.createModule(.{ .root_source_file = build_options });
 
     const toolkit = b.createModule(.{
-        .root_source_file = waystep.path("src/toolkit.zig"),
+        .root_source_file = wstk.path("src/wstk.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "c", .module = c_mod },
-            .{ .name = "build_options", .module = build_options_mod },
-        },
+        .imports = &.{.{ .name = "c", .module = c_mod }},
     });
     for (system_libs) |lib| toolkit.linkSystemLibrary(lib, .{});
-    toolkit.addCSourceFile(.{ .file = waystep.path("src/render/raster/codec.c") });
+    toolkit.addCSourceFile(.{ .file = wstk.path("src/render/raster/codec.c") });
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

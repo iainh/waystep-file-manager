@@ -4,9 +4,8 @@
     .fingerprint = 0xff946a0af37d827b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        // WayStep's WINGs widgets, text, raster images, defaults domains
-        // and themes, built from its source tree (src/toolkit.zig).
-        .waystep = .{ .path = "../waystep" },
+        // wstk, the WayStep Toolkit, built from its source tree.
+        .wstk = .{ .path = "../wstk" },
     },
     .paths = .{
         "build.zig",
