@@ -102,20 +102,3 @@ uint8_t *fm_image_load_scaled(const char *path, int max_w, int max_h, int *w, in
 	g_object_unref(turned);
 	return out;
 }
-
-int fm_thumbnail_save(const char *path, const uint8_t *rgba, int w, int h, const char *uri, long long mtime) {
-	GdkPixbuf *pb = gdk_pixbuf_new_from_data(rgba, GDK_COLORSPACE_RGB, TRUE, 8, w, h, w * 4, NULL, NULL);
-	if (!pb) return -1;
-	char tmp[4096], mt[32];
-	snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
-	snprintf(mt, sizeof mt, "%lld", mtime);
-	GError *err = NULL;
-	gboolean ok = gdk_pixbuf_save(pb, tmp, "png", &err, "tEXt::Thumb::URI", uri, "tEXt::Thumb::MTime", mt, NULL);
-	if (err) g_error_free(err);
-	g_object_unref(pb);
-	if (!ok || rename(tmp, path) != 0) {
-		unlink(tmp);
-		return -1;
-	}
-	return 0;
-}

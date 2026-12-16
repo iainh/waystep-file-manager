@@ -16,8 +16,4 @@ uint8_t *fm_svg_render_file(const char *path, int width, int height);
  * scaled down to fit max_w x max_h (never up). Sets *w and *h. */
 uint8_t *fm_image_load_scaled(const char *path, int max_w, int max_h, int *w, int *h);
 
-/* Saves an image as a PNG thumbnail with the freedesktop thumbnail keys,
- * through a temporary file renamed into place. 0 on success. */
-int fm_thumbnail_save(const char *path, const uint8_t *rgba, int w, int h, const char *uri, long long mtime);
-
 #endif

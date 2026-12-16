@@ -96,7 +96,6 @@ test {
     _ = @import("ops.zig");
     _ = @import("style.zig");
     _ = @import("menu.zig");
-    _ = @import("thumbs.zig");
     _ = @import("panels.zig");
     _ = @import("window.zig");
     _ = app_mod;

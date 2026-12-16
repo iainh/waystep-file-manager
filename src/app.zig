@@ -20,7 +20,7 @@ const Entry = folder_mod.Entry;
 const state_mod = @import("state.zig");
 const ops = @import("ops.zig");
 const menu = @import("menu.zig");
-const thumbs_mod = @import("thumbs.zig");
+const thumbs_mod = toolkit.raster.thumbnails;
 const FolderWindow = @import("window.zig").FolderWindow;
 const panels = @import("panels.zig");
 
@@ -155,7 +155,7 @@ pub const App = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         app.db.load(io, try mime_mod.Db.standardDirs(arena.allocator(), env, home));
-        app.thumbs.init(app.wake_fd, env, home);
+        app.thumbs.init(app.wake_fd, env, home, .{ .load = loadThumbnail });
         app.menus.nav = .{ .ctx = app, .f = navItems };
         app.loadUserDirs();
         disp.watch(app.wake_fd, app, onWake);
@@ -537,6 +537,15 @@ pub const App = struct {
     /// The thumbnail of a picture, once made.
     pub fn thumbFor(app: *App, path: []const u8, mtime: i64) ?*raster.Image {
         return app.thumbs.get(path, mtime);
+    }
+
+    /// A picture for a thumbnail, through gdk-pixbuf, which reads more
+    /// kinds than the toolkit.
+    fn loadThumbnail(path: [:0]const u8, max: u32) ?*raster.Image {
+        var w: c_int = 0;
+        var h: c_int = 0;
+        const data = c.fm_image_load_scaled(path.ptr, @intCast(max), @intCast(max), &w, &h) orelse return null;
+        return icons_mod.fromRgba(data, @intCast(w), @intCast(h));
     }
 
     // ---- navigation menus ----
