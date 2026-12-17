@@ -4,6 +4,8 @@ const wstk_build = @import("wstk");
 /// Libraries the file manager links (pkg-config) beyond wstk's.
 const system_libs = [_][]const u8{
     "libmagic",
+    // UDisks, on the system bus.
+    "dbus-1",
     // Icons and thumbnails, through src/image.c.
     "librsvg-2.0",
     "gdk-pixbuf-2.0",

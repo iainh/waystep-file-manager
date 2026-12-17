@@ -23,6 +23,7 @@ const menu = toolkit.menu;
 const thumbs_mod = toolkit.raster.thumbnails;
 const FolderWindow = @import("window.zig").FolderWindow;
 const panels = @import("panels.zig");
+const udisks_mod = @import("udisks.zig");
 
 const gpa = std.heap.c_allocator;
 const log = std.log.scoped(.app);
@@ -48,6 +49,9 @@ pub const Cmd = enum(u32) {
     restore,
     empty_trash,
     unmount,
+    mount,
+    eject,
+    power_off,
     new_folder,
     new_from_template,
     view_icons,
@@ -122,6 +126,8 @@ pub const App = struct {
     listen_fd: i32 = -1,
     /// GTK's settings, watched to follow a change to the desktop's font.
     gtk: toolkit.gtk_settings.Watcher = .{},
+    /// The disks and volumes, for the Disks windows.
+    udisks: udisks_mod.Udisks = .{},
 
     pub fn create(io: std.Io, env: *const std.process.Environ.Map, home: []const u8) !*App {
         // Icons scaled so their transparent edges stay clean.
@@ -162,6 +168,8 @@ pub const App = struct {
         disp.watch(app.tick_fd, app, onTick);
         app.gtk = .init(gpa, io, env, home);
         if (app.gtk.fd >= 0) disp.watch(app.gtk.fd, app, onGtkSettings);
+        app.udisks.connect(app);
+        if (app.udisks.fd >= 0) disp.watch(app.udisks.fd, app, onUdisks);
         return app;
     }
 
@@ -257,7 +265,8 @@ pub const App = struct {
         for (app.windows.items) |w| w.surface.redraw();
     }
 
-    /// The Disks windows show whether the Trash is full.
+    /// The Disks windows show whether the Trash is full, and UDisks'
+    /// volumes as they come, go, mount and unmount.
     pub fn refreshDisks(app: *App) void {
         for (app.windows.items) |w| if (w.folder.disks) w.reloadNow();
     }
@@ -654,8 +663,15 @@ pub const App = struct {
         const app: *App = @ptrCast(@alignCast(ctx));
         var n: u64 = 0;
         _ = c.read(fd, &n, 8);
+        app.udisks.ready();
         _ = panels.update(app);
         app.redrawAll();
+    }
+
+    /// UDisks sent something.
+    fn onUdisks(ctx: *anyopaque, _: i32) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.udisks.ready();
     }
 
     fn onTick(ctx: *anyopaque, fd: i32) void {

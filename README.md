@@ -32,8 +32,16 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   changed, and the application that opens the file. A picture dropped
   on a folder's icon there becomes the folder's icon, kept in its
   `.directory` file as Dolphin keeps it; Revert Icon puts it back.
-- **Disks window** (`--disks`): Home, the file system, mounted volumes
-  (with Unmount) and the Trash.
+- **Disks window** (`--disks`): Home, the file system, the volumes
+  UDisks knows of, mounted or not, network shares and the Trash. As in
+  GNOME Files, the system's own partitions, swap, and volumes UDisks
+  marks to be ignored or as the system's are left out. Opening a volume
+  mounts it and opens its folder; an encrypted one asks for its
+  passphrase first. A volume's menu has Mount or Unlock, Unmount, and
+  for a removable drive Eject and Power Off, which unmount and lock its
+  volumes first. polkit asks for a password through the session's agent
+  when one is needed, and the windows keep working while it does. The
+  window follows drives as they are plugged in and taken out.
 
 ## Keys
 
@@ -59,12 +67,18 @@ Needs Zig 0.17, [wstk](https://github.com/iainh/wstk), the WayStep Toolkit, whic
 fetches at the version `build.zig.zon` pins (`zig build --fork=../wstk`
 uses a checkout instead), and the development
 files for wayland-client, xkbcommon, freetype, fontconfig, libpng,
-libjpeg, libmagic, librsvg and gdk-pixbuf.
+libjpeg, libmagic, librsvg, gdk-pixbuf and dbus-1.
 
 ```sh
 zig build            # zig-out/bin/waystep-file-manager
 zig build test
+scripts/disks-test.sh  # the Disks window against a fake UDisks
 ```
+
+The file manager links libdbus (dbus-1) to reach UDisks on the system
+bus. `scripts/disks-test.sh` needs unshare, dbus-run-session, Python 3
+with PyGObject and WayStep built beside this tree; it never reaches the
+real UDisks or polkit.
 
 ## Dragging
 

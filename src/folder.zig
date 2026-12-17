@@ -6,6 +6,7 @@
 const std = @import("std");
 const c = @import("c");
 const mime_mod = @import("mime.zig");
+const udisks_mod = @import("udisks.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -32,11 +33,13 @@ pub const Entry = struct {
     hidden: bool,
     /// A cut entry shows dimmed until pasted.
     cut: bool = false,
-    /// In the Disks window: the folder the entry opens (owned), its icon,
-    /// and the device to unmount, when it can be (owned).
+    /// In the Disks window: the folder the entry opens (owned), null for
+    /// a volume not mounted; its icon; its device (owned); and the UDisks
+    /// block it is, which mounts and unmounts it (owned).
     target: ?[:0]u8 = null,
     icon: ?[]const u8 = null,
     device: ?[:0]u8 = null,
+    object: ?[:0]u8 = null,
 
     pub fn isDir(e: *const Entry) bool {
         return e.kind == .dir or e.kind == .link_dir;
@@ -54,6 +57,7 @@ pub const Entry = struct {
         gpa.free(e.name);
         if (e.target) |t| gpa.free(t);
         if (e.device) |d| gpa.free(d);
+        if (e.object) |o| gpa.free(o);
     }
 
     /// The path the entry opens: its own, or its target in the Disks window.
@@ -80,15 +84,19 @@ pub const Folder = struct {
     disks: bool = false,
     trash: [:0]const u8 = "",
     home: ?[:0]u8 = null,
+    /// The Disks window's volumes, mounted or not, when UDisks runs.
+    udisks: ?*udisks_mod.Udisks = null,
 
     pub const disks_path = "disks:";
 
     /// The Disks window's folder: Home, the file system, the volumes
+    /// UDisks has that are the person's, mounted or not, any others
     /// mounted under /media, /run/media and /mnt, network shares, and the
-    /// Trash. /proc/self/mounts tells when they change.
-    pub fn openDisks(home: []const u8, trash: [:0]const u8) !*Folder {
+    /// Trash. /proc/self/mounts tells when mounts change, and UDisks when
+    /// its volumes do.
+    pub fn openDisks(home: []const u8, trash: [:0]const u8, udisks: ?*udisks_mod.Udisks) !*Folder {
         const f = try gpa.create(Folder);
-        f.* = .{ .path = try gpa.dupeSentinel(u8, disks_path, 0), .disks = true, .trash = trash };
+        f.* = .{ .path = try gpa.dupeSentinel(u8, disks_path, 0), .disks = true, .trash = trash, .udisks = udisks };
         f.fd = c.open("/proc/self/mounts", c.O_RDONLY | c.O_CLOEXEC);
         f.home = try gpa.dupeSentinel(u8, home, 0);
         f.reload();
@@ -185,9 +193,10 @@ pub const Folder = struct {
         const add = struct {
             fn add(fo: *Folder, e: ?Entry) void {
                 var en = e orelse return;
-                // Two volumes of one name: the later one shows its path.
+                // Two volumes of one name: the later one shows its path,
+                // or its device when it is not mounted.
                 if (fo.find(en.name) != null) {
-                    const full = gpa.dupeSentinel(u8, en.target.?, 0) catch return en.deinit();
+                    const full = if (en.target) |t| gpa.dupeSentinel(u8, t, 0) catch return en.deinit() else std.fmt.allocPrintSentinel(gpa, "{s} ({s})", .{ en.name, std.fs.path.basename(en.device orelse "") }, 0) catch return en.deinit();
                     gpa.free(en.name);
                     en.name = full;
                 }
@@ -196,6 +205,13 @@ pub const Folder = struct {
         }.add;
         add(f, virtualEntry("Home", f.home orelse "/", "user-home", null));
         add(f, virtualEntry("File System", "/", "drive-harddisk", null));
+        if (f.udisks) |u| for (u.objects.items) |*o| {
+            if (!u.shown(o, f.home orelse "/")) continue;
+            var nb: [256]u8 = undefined;
+            var en = virtualEntry(u.name(o, &nb), o.mountPoint(), u.icon(o), o.device) orelse continue;
+            en.object = gpa.dupeSentinel(u8, o.path, 0) catch null;
+            add(f, en);
+        };
         var mbuf: std.ArrayList(u8) = .empty;
         defer mbuf.deinit(gpa);
         const mfd = c.open("/proc/self/mounts", c.O_RDONLY | c.O_CLOEXEC);
@@ -217,10 +233,17 @@ pub const Folder = struct {
             const dir = unescapeMount(it.next() orelse continue, &dbuf);
             const fstype = it.next() orelse continue;
             if (!shownMount(dev, dir, fstype)) continue;
+            // Shown already, as one of UDisks' volumes.
+            if (f.hasTarget(dir)) continue;
             const removable = !std.mem.startsWith(u8, dev, "/dev/") or std.mem.indexOf(u8, dir, "media") != null;
             add(f, virtualEntry(std.fs.path.basename(dir), dir, if (removable) "drive-removable-media" else "drive-harddisk", dev));
         }
         add(f, virtualEntry("Trash", f.trash, if (trashEmpty(f.trash)) "user-trash" else "user-trash-full", null));
+    }
+
+    fn hasTarget(f: *Folder, dir: []const u8) bool {
+        for (f.entries.items) |*e| if (e.target) |t| if (std.mem.eql(u8, t, dir)) return true;
+        return false;
     }
 
     /// The entry called `name`.
@@ -328,14 +351,18 @@ pub fn shownMount(dev: []const u8, dir: []const u8, fstype: []const u8) bool {
     return std.mem.eql(u8, dir, "/mnt");
 }
 
-fn virtualEntry(name: []const u8, target: []const u8, icon: []const u8, device: ?[]const u8) ?Entry {
-    var st: c.struct_stat = undefined;
-    var tbuf: [std.fs.max_path_bytes:0]u8 = undefined;
-    const tz = std.fmt.bufPrintSentinel(&tbuf, "{s}", .{target}, 0) catch return null;
-    if (c.stat(tz.ptr, &st) != 0) st = std.mem.zeroes(c.struct_stat);
+/// An entry of the Disks window, opening `target`; a volume not mounted
+/// has none, and is not a folder until it is mounted.
+fn virtualEntry(name: []const u8, target: ?[]const u8, icon: []const u8, device: ?[]const u8) ?Entry {
+    var st = std.mem.zeroes(c.struct_stat);
+    if (target) |t| {
+        var tbuf: [std.fs.max_path_bytes:0]u8 = undefined;
+        const tz = std.fmt.bufPrintSentinel(&tbuf, "{s}", .{t}, 0) catch return null;
+        if (c.stat(tz.ptr, &st) != 0) st = std.mem.zeroes(c.struct_stat);
+    }
     return .{
         .name = gpa.dupeSentinel(u8, name, 0) catch return null,
-        .kind = .dir,
+        .kind = if (target != null) .dir else .special,
         .size = 0,
         .mtime = st.st_mtim.tv_sec,
         .ctime = st.st_ctim.tv_sec,
@@ -347,7 +374,7 @@ fn virtualEntry(name: []const u8, target: []const u8, icon: []const u8, device: 
         .ino = st.st_ino,
         .hidden = false,
         .mime = mime_mod.directory,
-        .target = gpa.dupeSentinel(u8, target, 0) catch return null,
+        .target = if (target) |t| gpa.dupeSentinel(u8, t, 0) catch return null else null,
         .icon = icon,
         .device = if (device) |d| gpa.dupeSentinel(u8, d, 0) catch null else null,
     };
@@ -498,7 +525,7 @@ test "mounts" {
 }
 
 test "disks" {
-    const f = try Folder.openDisks("/tmp", "/nonexistent/Trash/files");
+    const f = try Folder.openDisks("/tmp", "/nonexistent/Trash/files", null);
     defer f.close();
     try std.testing.expectEqualStrings("/tmp", f.find("Home").?.target.?);
     try std.testing.expectEqualStrings("user-trash", f.find("Trash").?.icon.?);

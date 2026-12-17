@@ -184,7 +184,7 @@ pub const FolderWindow = struct {
 
     pub fn create(app: *App, path: []const u8) !*FolderWindow {
         const disks = std.mem.eql(u8, path, Folder.disks_path);
-        const f = if (disks) try Folder.openDisks(app.home, app.trash_files) else try Folder.open(path);
+        const f = if (disks) try Folder.openDisks(app.home, app.trash_files, &app.udisks) else try Folder.open(path);
         errdefer f.close();
         const w = try gpa.create(FolderWindow);
         errdefer gpa.destroy(w);
@@ -1014,7 +1014,7 @@ pub const FolderWindow = struct {
 
     /// The entry's kind as people read it: "PNG image", "Folder".
     fn kindOf(w: *FolderWindow, e: *const Entry) []const u8 {
-        if (w.folder.disks) return if (e.device != null) "Volume" else if (std.mem.eql(u8, e.name, "Trash")) "Trash" else "Folder";
+        if (w.folder.disks) return if (e.device != null or e.object != null) "Volume" else if (std.mem.eql(u8, e.name, "Trash")) "Trash" else "Folder";
         if (e.isDir()) return if (e.isLink()) "Link to folder" else "Folder";
         if (e.kind == .broken_link) return "Broken link";
         const m = e.mime orelse return "";
@@ -1816,6 +1816,11 @@ pub const FolderWindow = struct {
                 for (w.slots.items) |s| {
                     const e = &f.entries.items[s.entry];
                     if (!e.selected) continue;
+                    // A volume not mounted is mounted first, or unlocked.
+                    if (e.object) |o| if (e.target == null) {
+                        app.udisks.open(o, e.name);
+                        continue;
+                    };
                     var pb: [std.fs.max_path_bytes]u8 = undefined;
                     const p = e.path(f, &pb);
                     if (e.isDir() or e.target != null) _ = app.openFolder(p) else app.openFile(p, e.mime);
@@ -1831,7 +1836,7 @@ pub const FolderWindow = struct {
             },
             .get_info => {
                 if (sel.items.len == 0) return panels.info(app, f.path);
-                for (sel.items) |p| panels.info(app, p);
+                for (sel.items) |p| if (!std.mem.startsWith(u8, p, Folder.disks_path)) panels.info(app, p);
             },
             .folder_info => if (!f.disks) panels.info(app, f.path),
             .rename => if (w.soleSelected()) |e| w.startRename(e.name),
@@ -1856,9 +1861,9 @@ pub const FolderWindow = struct {
             },
             .restore => if (w.isTrash()) app.startJob(.restore, sel.items, null),
             .empty_trash => app.emptyTrash(),
-            .unmount => if (w.soleSelected()) |e| if (e.device) |dev| {
-                apps_spawn(&.{ "udisksctl", "unmount", "-b", dev });
-            },
+            .mount => if (w.soleSelected()) |e| if (e.object) |o| app.udisks.mount(o, e.name, false),
+            .unmount => if (w.soleSelected()) |e| if (e.object) |o| app.udisks.unmount(o, e.name),
+            .eject, .power_off => if (w.soleSelected()) |e| if (e.object) |o| app.udisks.eject(o, e.name, which == .power_off),
             .new_folder => w.newFolder(),
             .new_from_template => if (arg) |p| {
                 const one = [_][]const u8{p};
@@ -1979,7 +1984,7 @@ pub const FolderWindow = struct {
         const sole = w.soleSelected();
         const trash = w.isTrash();
         items.append(a, .{ .label = "Open", .key = "Ctrl+O", .id = cmd(.open) }) catch {};
-        if (sole) |e| if (!e.isDir() and e.target == null and !trash) {
+        if (sole) |e| if (!e.isDir() and e.target == null and !trash and !f.disks) {
             const m = e.mime orelse mime_mod.unknown;
             const list = app.apps.forMime(&app.db, m);
             defer gpa.free(list);
@@ -1999,9 +2004,17 @@ pub const FolderWindow = struct {
             const p = a.dupe(u8, e.path(f, &pb)) catch "";
             items.append(a, .{ .label = "Contents", .nav = p }) catch {};
         };
-        items.append(a, .{ .label = "Get Info", .key = "Ctrl+I", .id = cmd(.get_info) }) catch {};
+        // A volume not mounted has nothing to tell until it is.
+        const unmounted = if (sole) |e| f.disks and e.object != null and e.target == null else false;
+        items.append(a, .{ .label = "Get Info", .key = "Ctrl+I", .id = cmd(.get_info), .enabled = !unmounted }) catch {};
         if (f.disks) {
-            if (sole) |e| if (e.device != null) items.append(a, .{ .label = "Unmount", .id = cmd(.unmount) }) catch {};
+            if (sole) |e| if (e.object) |o| {
+                if (e.target != null) {
+                    items.append(a, .{ .label = "Unmount", .id = cmd(.unmount) }) catch {};
+                } else items.append(a, .{ .label = if (app.udisks.isLocked(o)) "Unlock\u{2026}" else "Mount", .id = cmd(.mount) }) catch {};
+                if (app.udisks.canEject(o)) items.append(a, .{ .label = "Eject", .id = cmd(.eject) }) catch {};
+                if (app.udisks.canPowerOff(o)) items.append(a, .{ .label = "Power Off", .id = cmd(.power_off) }) catch {};
+            };
             if (sole) |e| if (std.mem.eql(u8, e.name, "Trash")) items.append(a, .{ .label = "Empty Trash", .id = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
         } else if (trash) {
             items.append(a, .{ .label = "Restore", .id = cmd(.restore) }) catch {};
@@ -2119,10 +2132,6 @@ fn templateItems(app: *App, a: std.mem.Allocator, dir: []const u8) []const menu.
     }
     if (items.items.len == 0) items.append(a, .{ .label = "(no templates)", .enabled = false }) catch {};
     return items.items;
-}
-
-fn apps_spawn(argv: []const []const u8) void {
-    @import("apps.zig").spawn(argv, null);
 }
 
 fn intersects(r: Rect, x0: i32, y0: i32, x1: i32, y1: i32) bool {

@@ -11,4 +11,5 @@
 #include <sys/un.h>
 #include <pthread.h>
 #include <magic.h>
+#include <dbus/dbus.h>
 #include "image.h"

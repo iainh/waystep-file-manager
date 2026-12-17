@@ -97,5 +97,6 @@ test {
     _ = @import("style.zig");
     _ = @import("panels.zig");
     _ = @import("window.zig");
+    _ = @import("udisks.zig");
     _ = app_mod;
 }

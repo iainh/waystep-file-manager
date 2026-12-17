@@ -3,7 +3,8 @@
 //! at the bottom right; Get Info (Tracker's info window: kind, size,
 //! where, dates, permissions and the application that opens it); and the
 //! progress panel of a copy, move or deletion, which asks what to do when
-//! a name is taken.
+//! a name is taken; and the panel asking for an encrypted volume's
+//! passphrase.
 //!
 //! A job's panel shows only when the job takes more than a moment, so
 //! quick copies do not flash a window.
@@ -97,7 +98,20 @@ const Job = struct {
     for_all: bool = false,
 };
 
-pub const Data = union(enum) { alert: Alert, info: Info, job: Job };
+/// Asking for an encrypted volume's passphrase, to unlock it.
+const Unlock = struct {
+    /// The encrypted block and the volume's name, both owned.
+    object: [:0]u8,
+    name: []u8,
+    field: ui.TextField,
+    /// UDisks is unlocking it: the field and Unlock wait.
+    busy: bool = false,
+    /// Why the last try failed, in `status_buf`.
+    status: []const u8 = "",
+    status_buf: [600]u8 = undefined,
+};
+
+pub const Data = union(enum) { alert: Alert, info: Info, job: Job, unlock: Unlock };
 
 pub const Panel = struct {
     app: *App,
@@ -189,6 +203,12 @@ pub const Panel = struct {
                 i.arena.deinit();
             },
             .job => |j| j.job.destroy(),
+            .unlock => |*k| {
+                std.crypto.secureZero(u8, k.field.text.items);
+                k.field.deinit(gpa);
+                gpa.free(k.object);
+                gpa.free(k.name);
+            },
         }
         p.ui.deinit();
         gpa.destroy(p);
@@ -256,6 +276,7 @@ pub const Panel = struct {
             .job => |*j| {
                 if (escape) j.job.cancel() else if (j.job.phase == .asking) j.job.reply(.replace, j.for_all);
             },
+            .unlock => if (enter) p.submitUnlock() else p.closeSoon(),
         }
         return true;
     }
@@ -266,6 +287,7 @@ pub const Panel = struct {
             .alert => try p.buildAlert(),
             .info => try p.buildInfo(),
             .job => try p.buildJob(),
+            .unlock => try p.buildUnlock(),
         }
     }
 
@@ -332,6 +354,69 @@ pub const Panel = struct {
         for (a.buttons.items[0..n], 0..) |label, i| {
             if (u.button(Id.of("alert", i), l.rect(buttons[i]), label, .{})) p.chooseAlert(i);
         }
+    }
+
+    // ---- unlocking ----
+
+    const passphrase_id = Id.of("passphrase", 0);
+
+    fn buildUnlock(p: *Panel) !void {
+        const u = &p.ui;
+        const k = &p.data.unlock;
+        k.field.setFont(u.theme.fonts.normal);
+        var tb: [300]u8 = undefined;
+        const title = std.fmt.bufPrint(&tb, "Unlock \u{201c}{s}\u{201d}", .{k.name}) catch "Unlock";
+        var mb: [400]u8 = undefined;
+        const message = std.fmt.bufPrint(&mb, "\u{201c}{s}\u{201d} is encrypted. Type its passphrase to unlock it.", .{k.name}) catch "";
+        var l = try u.layout(.{ .w = p.width, .h = p.height }, .{ .spacing = .none });
+        const head = try heading(&l, title, null);
+        const body = try l.column(l.root, .{ .expand = true, .inset = .{ .px = 16 } });
+        const text = try l.wrapLabel(body, message, .normal, .{});
+        const line = try l.row(body, .{});
+        const prompt = try l.label(line, "Passphrase:", .normal, .{ .@"align" = .center });
+        const field = try l.field(line, .{ .expand = true, .@"align" = .center });
+        // Two lines, so a failure fits without the panel growing.
+        const status = try l.leaf(body, .{}, .fixed(2 * u.theme.metrics.line_height), .{});
+        const foot = try buttonRow(&l);
+        const cancel = try l.button(foot, "Cancel", .{ .min_width = 80 });
+        const ok = try l.button(foot, "Unlock", .{ .min_width = 80 });
+        if (p.measured(&l)) return;
+        l.solve();
+
+        if (p.app.icons.get("dialog-password", 96) orelse p.alertIcon()) |img| u.image(img, l.rect(head.icon));
+        u.label(l.rect(head.title), title, .{ .font = u.theme.title });
+        paintRule(u, l.rect(head.rule));
+        u.label(l.rect(text), message, .{ .wrap = true });
+        u.label(l.rect(prompt), "Passphrase:", .{ .color = if (k.busy) pal.disabled else null });
+        if (k.busy) {
+            u.focus = null;
+            if (u.painting()) {
+                const r = l.rect(field);
+                u.fill(r, pal.gray);
+                u.canvas().outline(r, pal.shade);
+            }
+        } else {
+            // The field has the keyboard while it takes the passphrase.
+            u.focus = passphrase_id;
+            if (try u.textField(passphrase_id, &k.field, l.rect(field), .{}) == .submitted) p.submitUnlock();
+        }
+        const shown = if (k.busy) "Unlocking\u{2026}" else k.status;
+        const red: ui.Color = .{ .r = 0xb0, .g = 0x10, .b = 0x10 };
+        u.label(l.rect(status), shown, .{ .wrap = true, .color = if (k.busy) null else red });
+        if (u.button(Id.of("unlock-cancel", 0), l.rect(cancel), "Cancel", .{})) p.closeSoon();
+        if (u.button(Id.of("unlock-ok", 0), l.rect(ok), "Unlock", .{ .enabled = !k.busy and k.field.text.items.len > 0 })) p.submitUnlock();
+    }
+
+    /// Hands the passphrase to UDisks, and wipes it from the field.
+    fn submitUnlock(p: *Panel) void {
+        const k = &p.data.unlock;
+        if (k.busy or k.field.text.items.len == 0) return;
+        k.status = "";
+        k.busy = p.app.udisks.unlock(k.object, k.field.text.items, k.name, p);
+        if (!k.busy) k.status = "The disk service, UDisks, cannot be reached.";
+        std.crypto.secureZero(u8, k.field.text.items);
+        k.field.setText(gpa, "") catch {};
+        if (p.surface) |s| s.redraw();
     }
 
     // ---- Get Info ----
@@ -745,6 +830,42 @@ pub fn info(app: *App, path_in: []const u8) void {
     p.show(std.fmt.bufPrint(&tb, "{s} Info", .{if (name.len == 0) "/" else name}) catch "Info");
 }
 
+/// Asks for the passphrase of the encrypted volume `object`, called
+/// `name`, and unlocks it with UDisks.
+pub fn unlock(app: *App, object: []const u8, name: []const u8) void {
+    for (app.panels.items) |p| if (p.data == .unlock and std.mem.eql(u8, p.data.unlock.object, object)) {
+        if (p.surface) |s| app.disp.activate(s);
+        return;
+    };
+    var k: Unlock = .{
+        .object = gpa.dupeSentinel(u8, object, 0) catch return,
+        .name = gpa.dupe(u8, name) catch return,
+        .field = ui.TextField.init(app.style.theme.fonts.normal, .{}),
+    };
+    k.field.secure = true;
+    const p = Panel.create(app, .{ .unlock = k }, 420) orelse return;
+    p.show("Unlock Volume");
+}
+
+/// How unlocking from panel `panel` went: it closes once the volume is
+/// unlocked, else says why it was not (nothing, when the person dismissed
+/// polkit's prompt). False when the panel has gone.
+pub fn unlockDone(app: *App, panel: *anyopaque, err: ?[]const u8) bool {
+    for (app.panels.items) |p| {
+        if (@as(*anyopaque, p) != panel or p.data != .unlock) continue;
+        const k = &p.data.unlock;
+        k.busy = false;
+        if (err) |e| {
+            const n = @min(e.len, k.status_buf.len);
+            @memcpy(k.status_buf[0..n], e[0..n]);
+            k.status = k.status_buf[0..n];
+            if (p.surface) |s| s.redraw();
+        } else p.closeSoon();
+        return true;
+    }
+    return false;
+}
+
 /// Shows a job's progress once it has run a moment.
 pub fn addJob(app: *App, j: *ops.Job) void {
     _ = Panel.create(app, .{ .job = .{ .job = j, .started = ops.monotonicMs() } }, 400);
@@ -760,7 +881,7 @@ pub fn update(app: *App) bool {
         const p = app.panels.items[i];
         switch (p.data) {
             .info => |in| if (in.measure != null) if (p.surface) |s| s.redraw(),
-            .alert => {},
+            .alert, .unlock => {},
             .job => |*jp| {
                 const j = jp.job;
                 j.lock();
