@@ -1055,7 +1055,7 @@ pub const FolderWindow = struct {
         cv.fill(.{ .x = st.x, .y = st.y + 1, .w = st.w, .h = 1 }, pal.white);
         // The path button: the folder's icon, opening its parents.
         const pb = g.path_button;
-        const pushed = w.path_menu_open and app.menus.isOpen();
+        const pushed = w.path_menu_open;
         ui.look.buttonFace(cv, pal, .{ .x = pb.x, .y = pb.y, .w = pb.w, .h = pb.h }, if (pushed) .pushed else .normal);
         const isz: i32 = 16;
         const px: u32 = @intFromFloat(@ceil(16 * frame.scale));
@@ -2110,9 +2110,26 @@ pub const FolderWindow = struct {
             }
         }
         items.append(a, .{ .label = "Disks", .id = cmd(.open_disks), .icon = app.icons.get("drive-harddisk", 32) }) catch {};
-        w.path_menu_open = true;
         const pb = g.path_button;
-        app.menus.open(w.surface, .{ .anchor = .{ pb.x, pb.y + pb.h, pb.w, 1 } }, items.items, pb.w, null, w.target());
+        app.menus.open(w.surface, .{ .anchor = .{ pb.x, pb.y + pb.h, pb.w, 1 } }, items.items, pb.w, null, .{ .ctx = w, .choose = pathChosen, .dismissed = pathDismissed });
+        // The button shows pushed until the menu closes.
+        if (app.menus.isOpen()) {
+            w.path_menu_open = true;
+            w.surface.redraw();
+        }
+    }
+
+    fn pathChosen(ctx: *anyopaque, id: usize, arg: ?[]const u8) void {
+        pathDismissed(ctx);
+        runCmd(ctx, id, arg);
+    }
+
+    /// Lets the path button up once its menu closes.
+    fn pathDismissed(ctx: *anyopaque) void {
+        const w: *FolderWindow = @ptrCast(@alignCast(ctx));
+        if (!w.app.windowAlive(w)) return;
+        w.path_menu_open = false;
+        w.surface.redraw();
     }
 };
 
