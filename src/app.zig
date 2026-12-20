@@ -726,7 +726,7 @@ pub const App = struct {
         const uris = ops.uriList(paths);
         defer gpa.free(uris);
         const items = [_]display.PayloadItem{.{ .mime = "text/uri-list", .data = uris }};
-        app.disp.startDrag(origin.surface, .{ .items = &items }, icon, 24, 24, .{ .ctx = app, .f = onDragDone });
+        app.disp.startDrag(origin.surface, .{ .items = &items }, icon, .{ 48, 48 }, 24, 24, .{ .ctx = app, .f = onDragDone });
     }
 
     fn onDragDone(ctx: *anyopaque) void {
