@@ -506,6 +506,41 @@ pub fn formatMode(buf: *[10]u8, mode: u32) []const u8 {
     return buf;
 }
 
+/// How the Select panel matches names, in the order its menu lists them.
+pub const Match = enum { starts_with, ends_with, contains, wildcard };
+
+/// Whether `name` matches `pattern` as the Select panel asks, ignoring
+/// the case of ASCII letters when `fold`. A wildcard pattern (*, ? and
+/// [...]) matches the whole name.
+pub fn nameMatches(how: Match, pattern: []const u8, name: []const u8, fold: bool) bool {
+    const ascii = std.ascii;
+    return switch (how) {
+        .starts_with => if (fold) ascii.startsWithIgnoreCase(name, pattern) else std.mem.startsWith(u8, name, pattern),
+        .ends_with => if (fold) ascii.endsWithIgnoreCase(name, pattern) else std.mem.endsWith(u8, name, pattern),
+        .contains => (if (fold) ascii.findIgnoreCase(name, pattern) else std.mem.find(u8, name, pattern)) != null,
+        .wildcard => {
+            if (!fold) return mime_mod.globMatch(pattern, name);
+            var pb: [1024]u8 = undefined;
+            var nb: [1024]u8 = undefined;
+            if (pattern.len > pb.len or name.len > nb.len) return false;
+            return mime_mod.globMatch(ascii.lowerString(&pb, pattern), ascii.lowerString(&nb, name));
+        },
+    };
+}
+
+test "name matching" {
+    try std.testing.expect(nameMatches(.ends_with, ".pdf", "Report.PDF", true));
+    try std.testing.expect(!nameMatches(.ends_with, ".pdf", "Report.PDF", false));
+    try std.testing.expect(!nameMatches(.starts_with, "port", "Report.PDF", true));
+    try std.testing.expect(nameMatches(.contains, "PORT", "Report.PDF", true));
+    try std.testing.expect(!nameMatches(.contains, "PORT", "Report.PDF", false));
+    try std.testing.expect(nameMatches(.wildcard, "r*.pdf", "Report.PDF", true));
+    try std.testing.expect(!nameMatches(.wildcard, "r*.pdf", "Report.PDF", false));
+    // A wildcard matches the whole name, not a part of it.
+    try std.testing.expect(!nameMatches(.wildcard, "report", "Report.PDF", true));
+    try std.testing.expect(nameMatches(.wildcard, "IMG_00[0-4]?.jpg", "img_0031.JPG", true));
+}
+
 test "natural order" {
     try std.testing.expect(naturalLess("file9", "file10"));
     try std.testing.expect(naturalLess("File2", "file10"));

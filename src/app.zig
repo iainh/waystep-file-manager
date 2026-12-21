@@ -66,6 +66,7 @@ pub const Cmd = enum(u32) {
     clean_up,
     keep_aligned,
     select_all,
+    select_matching,
     invert_selection,
     resize_to_fit,
     open_parent,

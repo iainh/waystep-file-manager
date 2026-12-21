@@ -368,6 +368,18 @@ pub const FolderWindow = struct {
         w.surface.redraw();
     }
 
+    /// The Select panel's choice: selects the shown items whose names
+    /// match, or those that do not when `invert`.
+    pub fn selectMatching(w: *FolderWindow, how: folder_mod.Match, pattern: []const u8, fold: bool, invert: bool) void {
+        w.layoutIfNeeded();
+        for (w.slots.items) |s| {
+            const e = &w.folder.entries.items[s.entry];
+            e.selected = folder_mod.nameMatches(how, pattern, e.name, fold) != invert;
+        }
+        w.revealSelection();
+        w.surface.redraw();
+    }
+
     // ---- timers ----
 
     fn armTimer(w: *FolderWindow) void {
@@ -1643,6 +1655,7 @@ pub const FolderWindow = struct {
                 c.XKB_KEY_v => .paste,
                 c.XKB_KEY_t => if (w.isTrash()) C.delete else C.trash,
                 c.XKB_KEY_a => .select_all,
+                c.XKB_KEY_A => .select_matching,
                 c.XKB_KEY_I => .invert_selection,
                 c.XKB_KEY_y => .resize_to_fit,
                 c.XKB_KEY_1 => .view_icons,
@@ -1917,6 +1930,7 @@ pub const FolderWindow = struct {
                     e.selected = !e.selected;
                 }
             },
+            .select_matching => panels.select(app, f.path),
             .resize_to_fit => w.resizeToFit(),
             .open_parent => {
                 if (f.disks) return;
@@ -2090,6 +2104,7 @@ pub const FolderWindow = struct {
         }
         if (w.isTrash()) items.append(a, .{ .label = "Empty Trash", .id = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
         items.append(a, .{ .label = "Select All", .key = "Ctrl+A", .id = cmd(.select_all) }) catch {};
+        items.append(a, .{ .label = "Select\u{2026}", .key = "Shift+Ctrl+A", .id = cmd(.select_matching) }) catch {};
         items.append(a, .{ .label = "Invert Selection", .key = "Shift+Ctrl+I", .id = cmd(.invert_selection) }) catch {};
         const views = a.dupe(menu.Item, &.{
             .{ .label = "Icons", .key = "Ctrl+1", .id = cmd(.view_icons), .check = v == .icons },

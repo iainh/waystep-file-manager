@@ -3,8 +3,8 @@
 //! at the bottom right; Get Info (Tracker's info window: kind, size,
 //! where, dates, permissions and the application that opens it); and the
 //! progress panel of a copy, move or deletion, which asks what to do when
-//! a name is taken; and the panel asking for an encrypted volume's
-//! passphrase.
+//! a name is taken; the panel asking for an encrypted volume's
+//! passphrase; and Tracker's Select panel, which selects items by name.
 //!
 //! A job's panel shows only when the job takes more than a moment, so
 //! quick copies do not flash a window.
@@ -111,7 +111,21 @@ const Unlock = struct {
     status_buf: [600]u8 = undefined,
 };
 
-pub const Data = union(enum) { alert: Alert, info: Info, job: Job, unlock: Unlock };
+/// Tracker's Select panel: selects the items of a folder's window whose
+/// names match.
+const Select = struct {
+    /// The folder whose window it selects in, owned.
+    path: []u8,
+    field: ui.TextField,
+    /// A `folder_mod.Match`, as the pop-up keeps it.
+    how: usize = 0,
+    fold: bool = true,
+    invert: bool = false,
+};
+
+const match_labels = [_][]const u8{ "starts with", "ends with", "contains", "matches wildcard" };
+
+pub const Data = union(enum) { alert: Alert, info: Info, job: Job, unlock: Unlock, select: Select };
 
 pub const Panel = struct {
     app: *App,
@@ -209,6 +223,10 @@ pub const Panel = struct {
                 gpa.free(k.object);
                 gpa.free(k.name);
             },
+            .select => |*s| {
+                s.field.deinit(gpa);
+                gpa.free(s.path);
+            },
         }
         p.ui.deinit();
         gpa.destroy(p);
@@ -277,6 +295,7 @@ pub const Panel = struct {
                 if (escape) j.job.cancel() else if (j.job.phase == .asking) j.job.reply(.replace, j.for_all);
             },
             .unlock => if (enter) p.submitUnlock() else p.closeSoon(),
+            .select => if (enter) p.submitSelect() else p.closeSoon(),
         }
         return true;
     }
@@ -288,6 +307,7 @@ pub const Panel = struct {
             .info => try p.buildInfo(),
             .job => try p.buildJob(),
             .unlock => try p.buildUnlock(),
+            .select => try p.buildSelect(),
         }
     }
 
@@ -405,6 +425,51 @@ pub const Panel = struct {
         u.label(l.rect(status), shown, .{ .wrap = true, .color = if (k.busy) null else red });
         if (u.button(Id.of("unlock-cancel", 0), l.rect(cancel), "Cancel", .{})) p.closeSoon();
         if (u.button(Id.of("unlock-ok", 0), l.rect(ok), "Unlock", .{ .enabled = !k.busy and k.field.text.items.len > 0 })) p.submitUnlock();
+    }
+
+    // ---- selecting by name ----
+
+    const pattern_id = Id.of("pattern", 0);
+
+    fn buildSelect(p: *Panel) !void {
+        const u = &p.ui;
+        const s = &p.data.select;
+        s.field.setFont(u.theme.fonts.normal);
+        var l = try u.layout(.{ .w = p.width, .h = p.height }, .{ .spacing = .none });
+        const body = try l.column(l.root, .{ .expand = true, .inset = .{ .px = 14 } });
+        const line = try l.row(body, .{});
+        const name = try l.label(line, "Name", .normal, .{ .@"align" = .center });
+        const how = try l.popUp(line, &match_labels, .{ .@"align" = .center });
+        const field = try l.field(line, .{ .expand = true, .@"align" = .center });
+        const switches = try l.row(body, .{ .spacing = .{ .px = 16 } });
+        const fold = try l.checkBox(switches, "Ignore case", .{});
+        const invert = try l.checkBox(switches, "Invert", .{});
+        const foot = try buttonRow(&l);
+        const cancel = try l.button(foot, "Cancel", .{ .min_width = 80 });
+        const ok = try l.button(foot, "Select", .{ .min_width = 80 });
+        if (p.measured(&l)) return;
+        l.solve();
+
+        u.label(l.rect(name), "Name", .{});
+        _ = try u.popUp(Id.of("how", 0), l.rect(how), &s.how, .{ .items = &match_labels });
+        // The field keeps the keyboard, so typing goes straight into it.
+        u.focus = pattern_id;
+        if (try u.textField(pattern_id, &s.field, l.rect(field), .{}) == .submitted) p.submitSelect();
+        _ = u.checkBox(Id.of("fold", 0), l.rect(fold), "Ignore case", &s.fold);
+        _ = u.checkBox(Id.of("invert", 0), l.rect(invert), "Invert", &s.invert);
+        if (u.button(Id.of("select-cancel", 0), l.rect(cancel), "Cancel", .{})) p.closeSoon();
+        if (u.button(Id.of("select-ok", 0), l.rect(ok), "Select", .{ .enabled = s.field.text.items.len > 0 })) p.submitSelect();
+    }
+
+    /// Selects in the folder's window, if it is still open, and closes.
+    fn submitSelect(p: *Panel) void {
+        const s = &p.data.select;
+        if (s.field.text.items.len == 0) return;
+        if (p.app.windowFor(s.path)) |w| {
+            w.selectMatching(@fromBackingInt(@intCast(s.how)), s.field.text.items, s.fold, s.invert);
+            p.app.disp.activate(w.surface);
+        }
+        p.closeSoon();
     }
 
     /// Hands the passphrase to UDisks, and wipes it from the field.
@@ -830,6 +895,22 @@ pub fn info(app: *App, path_in: []const u8) void {
     p.show(std.fmt.bufPrint(&tb, "{s} Info", .{if (name.len == 0) "/" else name}) catch "Info");
 }
 
+/// The Select panel for the window of the folder at `path`.
+pub fn select(app: *App, path: []const u8) void {
+    for (app.panels.items) |p| if (p.data == .select and std.mem.eql(u8, p.data.select.path, path)) {
+        if (p.surface) |s| app.disp.activate(s);
+        return;
+    };
+    const s: Select = .{
+        .path = gpa.dupe(u8, path) catch return,
+        .field = ui.TextField.init(app.style.theme.fonts.normal, .{}),
+    };
+    const p = Panel.create(app, .{ .select = s }, 420) orelse return;
+    var tb: [300]u8 = undefined;
+    const name = std.fs.path.basename(path);
+    p.show(std.fmt.bufPrint(&tb, "Select in {s}", .{if (name.len == 0) "/" else name}) catch "Select");
+}
+
 /// Asks for the passphrase of the encrypted volume `object`, called
 /// `name`, and unlocks it with UDisks.
 pub fn unlock(app: *App, object: []const u8, name: []const u8) void {
@@ -881,7 +962,7 @@ pub fn update(app: *App) bool {
         const p = app.panels.items[i];
         switch (p.data) {
             .info => |in| if (in.measure != null) if (p.surface) |s| s.redraw(),
-            .alert, .unlock => {},
+            .alert, .unlock, .select => {},
             .job => |*jp| {
                 const j = jp.job;
                 j.lock();
