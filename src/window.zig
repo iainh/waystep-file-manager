@@ -234,6 +234,14 @@ pub const FolderWindow = struct {
         return w;
     }
 
+    /// Shows the folder's name again, after it was renamed or moved.
+    pub fn retitle(w: *FolderWindow) void {
+        var tb: [256]u8 = undefined;
+        w.surface.setTitle(w.title(&tb));
+        w.measureFree();
+        w.surface.redraw();
+    }
+
     fn title(w: *const FolderWindow, buf: []u8) []const u8 {
         const f = w.folder;
         if (f.disks) return "Disks";
@@ -329,8 +337,9 @@ pub const FolderWindow = struct {
     /// Reads the folder again now.
     pub fn reloadNow(w: *FolderWindow) void {
         w.reload_at = null;
-        if (!w.folder.exists()) {
-            // The folder went away (deleted, or its volume unmounted).
+        if (!w.folder.exists() and !w.app.followMoved(w)) {
+            // The folder went away (deleted, put in the Trash, or its
+            // volume unmounted).
             w.closeLater();
             return;
         }
@@ -1394,6 +1403,8 @@ pub const FolderWindow = struct {
             w.app.alert("Cannot Rename", std.fmt.bufPrint(&mb, "\u{201c}{s}\u{201d} cannot be renamed: {s}.", .{ r.name, std.mem.span(c.strerror(std.c._errno().*)) }) catch "The item cannot be renamed.");
             return w.cancelRename();
         }
+        // A folder's window and saved state go with it.
+        if (ops.isDirectory(new_path)) w.app.folderMoved(old_path, new_path);
         // The item keeps its place under its new name.
         for ([_]View{ .icons, .mini }) |v| if (w.state.places(v).get(r.name)) |p| w.state.setPlace(v, new, p);
         var pos: ?[2]i32 = null;

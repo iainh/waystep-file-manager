@@ -130,6 +130,9 @@ pub const App = struct {
     /// window not sprung; closed again when the drag leaves them or ends.
     sprung: std.ArrayList(*FolderWindow) = .empty,
     pending_drop: ?PendingDrop = null,
+    /// Where the last moves went (owned, newest last), where a window
+    /// whose folder moved looks for it.
+    move_dests: std.ArrayList([]u8) = .empty,
     /// The XDG user directories and their icons.
     special: std.ArrayList(Special) = .empty,
     /// Folders' own icons from their .directory files, by path (both
@@ -669,6 +672,10 @@ pub const App = struct {
 
     pub fn startJob(app: *App, kind: ops.Kind, sources: []const []const u8, dest: ?[]const u8) void {
         if (sources.len == 0) return;
+        if (kind == .move) if (dest) |d| {
+            if (app.move_dests.items.len == 8) gpa.free(app.move_dests.orderedRemove(0));
+            if (gpa.dupe(u8, d)) |x| app.move_dests.append(gpa, x) catch gpa.free(x) else |_| {}
+        };
         const j = ops.Job.create(kind, sources, dest, app.trash, app.wake_fd) catch return;
         j.start() catch {
             j.destroy();
@@ -678,9 +685,50 @@ pub const App = struct {
         app.tick(true);
     }
 
+    /// The folder of `w` is no longer at its path. When it was renamed, or
+    /// moved where it can be found (see `Folder.findMoved`), and not to a
+    /// Trash, the window and those of the folders inside it follow it, and
+    /// true is returned.
+    pub fn followMoved(app: *App, w: *FolderWindow) bool {
+        var places: std.ArrayList([]const u8) = .empty;
+        defer places.deinit(gpa);
+        places.append(gpa, std.fs.path.dirname(w.folder.path) orelse return false) catch return false;
+        for (app.windows.items) |x| if (x != w and !x.folder.disks) places.append(gpa, x.folder.path) catch {};
+        var i = app.move_dests.items.len;
+        while (i > 0) : (i -= 1) places.append(gpa, app.move_dests.items[i - 1]) catch {};
+        var nb: [std.fs.max_path_bytes]u8 = undefined;
+        const now = w.folder.findMoved(places.items, &nb) orelse return false;
+        if (ops.isWithin(now, app.trash_files) or std.mem.indexOf(u8, now, "/.Trash-") != null) return false;
+        var ob: [std.fs.max_path_bytes]u8 = undefined;
+        app.folderMoved(std.fmt.bufPrint(&ob, "{s}", .{w.folder.path}) catch return false, now);
+        return true;
+    }
+
+    /// The folder at `old` is now at `new`: the windows of it and of the
+    /// folders in it show their new paths, and their saved states go with
+    /// them.
+    pub fn folderMoved(app: *App, old: []const u8, new: []const u8) void {
+        app.states.moveTree(old, new);
+        for (app.windows.items) |x| {
+            if (x.folder.disks or !ops.isWithin(x.folder.path, old)) continue;
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const p = std.fmt.bufPrint(&pb, "{s}{s}", .{ new, x.folder.path[old.len..] }) catch continue;
+            x.folder.setPath(p) catch continue;
+            x.retitle();
+        }
+    }
+
     /// A job ended: the items it made are selected in their folder's
     /// window, and the Disks windows show the Trash's new state.
     pub fn jobFinished(app: *App, j: *ops.Job) void {
+        // The folders a move took keep their saved states; a window open
+        // on one has followed it already.
+        if (j.kind == .move) if (j.dest) |d| for (j.sources.items) |src| {
+            if (ops.exists(src)) continue;
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const to = ops.join(&pb, d, std.fs.path.basename(src));
+            if (ops.isDirectory(to)) app.states.moveTree(src, to);
+        };
         if (j.dest) |d| if (app.windowFor(d)) |w| {
             if (j.made.items.len > 0) w.selectAfterReload(j.made.items);
         };

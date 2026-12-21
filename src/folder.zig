@@ -86,6 +86,10 @@ pub const Folder = struct {
     home: ?[:0]u8 = null,
     /// The Disks window's volumes, mounted or not, when UDisks runs.
     udisks: ?*udisks_mod.Udisks = null,
+    /// Which folder it is, so it can be found again when it is renamed
+    /// or moved.
+    dev: u64 = 0,
+    ino: u64 = 0,
 
     pub const disks_path = "disks:";
 
@@ -108,8 +112,42 @@ pub const Folder = struct {
         f.* = .{ .path = try gpa.dupeSentinel(u8, path, 0) };
         f.fd = c.inotify_init1(c.IN_NONBLOCK | c.IN_CLOEXEC);
         if (f.fd >= 0) f.wd = c.inotify_add_watch(f.fd, f.path.ptr, c.IN_CREATE | c.IN_DELETE | c.IN_MOVED_FROM | c.IN_MOVED_TO | c.IN_ATTRIB | c.IN_CLOSE_WRITE | c.IN_DELETE_SELF | c.IN_MOVE_SELF | c.IN_MODIFY);
+        var st: c.struct_stat = undefined;
+        if (c.stat(f.path.ptr, &st) == 0) {
+            f.dev = st.st_dev;
+            f.ino = st.st_ino;
+        }
         f.reload();
         return f;
+    }
+
+    /// The folder is now at `path`, renamed or moved there.
+    pub fn setPath(f: *Folder, path: []const u8) !void {
+        const p = try gpa.dupeSentinel(u8, path, 0);
+        gpa.free(f.path);
+        f.path = p;
+    }
+
+    /// Where the folder went when it is no longer at its path: the first
+    /// of the folders `places` that holds it (a rename or move keeps it on
+    /// its file system, so it is the same folder there). Null when none
+    /// does, or it was deleted.
+    pub fn findMoved(f: *const Folder, places: []const []const u8, buf: []u8) ?[:0]const u8 {
+        if (f.disks or f.ino == 0) return null;
+        for (places) |dir| {
+            var db: [std.fs.max_path_bytes]u8 = undefined;
+            const dz = std.fmt.bufPrintSentinel(&db, "{s}", .{dir}, 0) catch continue;
+            const dh = c.opendir(dz.ptr) orelse continue;
+            defer _ = c.closedir(dh);
+            while (c.readdir(dh)) |de| {
+                const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                var st: c.struct_stat = undefined;
+                if (c.fstatat(c.dirfd(dh), name.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) continue;
+                if (st.st_ino == f.ino and st.st_dev == f.dev) return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ if (std.mem.eql(u8, dir, "/")) "" else dir, name }, 0) catch null;
+            }
+        }
+        return null;
     }
 
     pub fn close(f: *Folder) void {
@@ -121,11 +159,13 @@ pub const Folder = struct {
         gpa.destroy(f);
     }
 
-    /// Whether the folder itself still exists.
+    /// Whether the folder itself is still at its path, and not another
+    /// made there since it moved.
     pub fn exists(f: *const Folder) bool {
         if (f.disks) return true;
         var st: c.struct_stat = undefined;
-        return c.stat(f.path.ptr, &st) == 0 and (st.st_mode & c.S_IFMT) == c.S_IFDIR;
+        if (c.stat(f.path.ptr, &st) != 0 or (st.st_mode & c.S_IFMT) != c.S_IFDIR) return false;
+        return f.ino == 0 or (st.st_ino == f.ino and st.st_dev == f.dev);
     }
 
     /// Drains the inotify queue: true when anything changed.

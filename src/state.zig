@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const c = @import("c");
+const ops = @import("ops.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -225,6 +226,48 @@ pub const Store = struct {
         _ = c.close(fd);
         if (off == data.len) _ = c.rename(tmp.ptr, file.ptr) else _ = c.unlink(tmp.ptr);
     }
+
+    /// The folder at `old` was renamed or moved to `new`: its state, and
+    /// that of each folder inside it, goes with it, as Tracker's does in
+    /// the folders' attributes.
+    pub fn moveTree(st: *const Store, old: []const u8, new: []const u8) void {
+        if (std.mem.eql(u8, old, new)) return;
+        const dh = c.opendir(st.dir.ptr) orelse return;
+        defer _ = c.closedir(dh);
+        // Collected first: saving adds files to the folder being read.
+        var found: std.ArrayList([]u8) = .empty;
+        defer {
+            for (found.items) |p| gpa.free(p);
+            found.deinit(gpa);
+        }
+        while (c.readdir(dh)) |de| {
+            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
+            if (name.len != 16) continue;
+            var fb: [std.fs.max_path_bytes]u8 = undefined;
+            const file = std.fmt.bufPrintSentinel(&fb, "{s}/{s}", .{ st.dir, name }, 0) catch continue;
+            const fd = c.open(file.ptr, c.O_RDONLY | c.O_CLOEXEC);
+            if (fd < 0) continue;
+            var head: [std.fs.max_path_bytes + 16]u8 = undefined;
+            const n = c.read(fd, &head, head.len);
+            _ = c.close(fd);
+            if (n <= 0) continue;
+            const first = std.mem.sliceTo(head[0..@intCast(n)], '\n');
+            if (!std.mem.startsWith(u8, first, "path ")) continue;
+            var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+            const saved = unescape(first[5..], &pbuf) orelse continue;
+            if (!ops.isWithin(saved, old)) continue;
+            found.append(gpa, gpa.dupe(u8, saved) catch continue) catch {};
+        }
+        for (found.items) |from| {
+            var to_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const to = std.fmt.bufPrint(&to_buf, "{s}{s}", .{ new, from[old.len..] }) catch continue;
+            var s = st.load(from);
+            defer s.deinit();
+            st.save(to, &s);
+            var fb: [std.fs.max_path_bytes]u8 = undefined;
+            _ = c.unlink(st.fileFor(from, &fb).ptr);
+        }
+    }
 };
 
 /// mkdir -p.
@@ -242,6 +285,38 @@ pub fn makePath(path: [:0]const u8) void {
             buf[i] = saved;
         }
     }
+}
+
+test "state follows a moved folder and those inside it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const rn = try tmp.dir.realPath(io, &rb);
+    const dir = try std.testing.allocator.dupeSentinel(u8, rb[0..rn], 0);
+    defer std.testing.allocator.free(dir);
+    const st: Store = .{ .dir = dir, .io = io };
+    for ([_]struct { []const u8, i32 }{ .{ "/p/a", 300 }, .{ "/p/a/x", 410 }, .{ "/p/ab", 520 } }) |e| {
+        var s: State = .{ .width = e[1] };
+        s.setPlace(.icons, "kept.txt", .{ .x = 7, .y = 9 });
+        defer s.deinit();
+        st.save(e[0], &s);
+    }
+    st.moveTree("/p/a", "/q/z");
+    var moved = st.load("/q/z");
+    defer moved.deinit();
+    try std.testing.expectEqual(@as(i32, 300), moved.width);
+    try std.testing.expectEqual(Place{ .x = 7, .y = 9 }, moved.icons.get("kept.txt").?);
+    var inner = st.load("/q/z/x");
+    defer inner.deinit();
+    try std.testing.expectEqual(@as(i32, 410), inner.width);
+    var gone = st.load("/p/a");
+    defer gone.deinit();
+    try std.testing.expectEqual(@as(i32, 0), gone.width);
+    // A folder whose name only starts the same stays.
+    var other = st.load("/p/ab");
+    defer other.deinit();
+    try std.testing.expectEqual(@as(i32, 520), other.width);
 }
 
 test "state round trip" {

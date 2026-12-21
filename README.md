@@ -8,6 +8,8 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
 - **One window per folder.** Opening a folder that is already open brings
   its window forward, even from another launch. Each window remembers its
   size, view, sort order, hidden-file setting and where its icons were put.
+  A folder renamed or moved keeps all that, and its open window follows
+  it; one put in the Trash or deleted closes its window.
 - **Three views:** large icons (with thumbnails of pictures, and names
   wrapped onto two lines, or all of a selected one's), mini icons and a
   list with sortable columns.
