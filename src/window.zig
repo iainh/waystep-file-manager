@@ -48,6 +48,9 @@ const reload_delay_ms = 120;
 const typeahead_ms = 1000;
 /// How long a drag rests on a folder before it springs open.
 const spring_delay_ms = 700;
+/// How long the right button held on an item waits before its menu opens
+/// without a release.
+const menu_hold_ms = 400;
 /// The lines a large icon's name may take, as in Plasma's folder view.
 const label_lines = 2;
 
@@ -71,6 +74,9 @@ const Press = struct {
     on_label: bool = false,
     mods: display.Mods,
     dragged: bool = false,
+    /// The right button, on an item: a drag asks where it drops, and
+    /// otherwise the item's menu opens on release or after a hold.
+    secondary: bool = false,
 };
 
 const Band = struct {
@@ -181,6 +187,8 @@ pub const FolderWindow = struct {
     /// open.
     spring_entry: ?usize = null,
     spring_at: ?i64 = null,
+    /// When a right press held on an item opens its menu.
+    menu_at: ?i64 = null,
 
     pub fn create(app: *App, path: []const u8) !*FolderWindow {
         const disks = std.mem.eql(u8, path, Folder.disks_path);
@@ -384,7 +392,7 @@ pub const FolderWindow = struct {
 
     fn armTimer(w: *FolderWindow) void {
         var next: ?i64 = null;
-        for ([_]?i64{ w.reload_at, w.rename_at, w.spring_at }) |t| if (t) |v| {
+        for ([_]?i64{ w.reload_at, w.rename_at, w.spring_at, w.menu_at }) |t| if (t) |v| {
             next = if (next) |n| @min(n, v) else v;
         };
         var spec = std.mem.zeroes(c.struct_itimerspec);
@@ -416,6 +424,13 @@ pub const FolderWindow = struct {
                 var pb: [std.fs.max_path_bytes]u8 = undefined;
                 w.app.springOpen(w.folder.entries.items[i].path(w.folder, &pb));
             }
+        };
+        if (w.menu_at) |t| if (t <= now) {
+            w.menu_at = null;
+            if (w.press) |p| if (p.secondary and !p.dragged) {
+                w.press = null;
+                w.itemMenu(p.x, p.y);
+            };
         };
         w.armTimer();
     }
@@ -1480,6 +1495,7 @@ pub const FolderWindow = struct {
         if (@abs(x - p.x) < drag_threshold and @abs(y - p.y) < drag_threshold) return;
         p.dragged = true;
         w.rename_at = null;
+        w.menu_at = null;
         const pc = w.toContent(g, p.x, p.y);
         if (p.slot) |slot| {
             // Drag the selected items.
@@ -1488,7 +1504,7 @@ pub const FolderWindow = struct {
             const e = &w.folder.entries.items[w.slots.items[slot].entry];
             const px: u32 = @intFromFloat(@ceil(48 * w.surface.scale()));
             const icon = w.app.iconFor(w.folder, e, px);
-            w.app.beginDrag(w, paths.items, icon, pc);
+            w.app.beginDrag(w, paths.items, icon, pc, p.secondary);
         } else {
             const base = gpa.alloc(bool, w.folder.entries.items.len) catch return;
             for (w.folder.entries.items, 0..) |e, i| base[i] = (p.mods.ctrl or p.mods.shift) and e.selected;
@@ -1524,9 +1540,13 @@ pub const FolderWindow = struct {
         const hit = w.hitAt(cp[0], cp[1]);
         if (button == c.BTN_RIGHT) {
             if (hit) |h| {
+                // As in Tracker, the item's menu waits to see whether the
+                // press becomes a drag.
                 const e = &w.folder.entries.items[w.slots.items[h.slot].entry];
                 if (!e.selected) w.selectSlot(h.slot, false);
-                w.itemMenu(x, y);
+                w.press = .{ .x = x, .y = y, .slot = h.slot, .mods = mods, .secondary = true };
+                w.menu_at = ops.monotonicMs() + menu_hold_ms;
+                w.armTimer();
             } else w.windowMenu(x, y);
             return;
         }
@@ -1571,8 +1591,14 @@ pub const FolderWindow = struct {
     }
 
     fn released(w: *FolderWindow, x: i32, y: i32, button: u32) void {
-        _ = x;
-        _ = y;
+        if (button == c.BTN_RIGHT) {
+            const p = w.press orelse return;
+            if (!p.secondary) return;
+            w.press = null;
+            w.menu_at = null;
+            if (!p.dragged) w.itemMenu(x, y);
+            return;
+        }
         if (button != c.BTN_LEFT) return;
         w.scroll_drag = null;
         w.column_drag = null;
@@ -1788,6 +1814,10 @@ pub const FolderWindow = struct {
                 defer list.deinit(gpa);
                 if (w.app.drag) |drag| {
                     for (drag.paths.items) |p| list.append(gpa, p) catch {};
+                    if (drag.secondary and !std.mem.eql(u8, dest, w.app.trash_files)) {
+                        w.app.askDrop(w, list.items, dest, d.x, d.y);
+                        return d.action;
+                    }
                 } else if (d.uris) |u| {
                     parsed = ops.parseUriList(u);
                     for (parsed.items) |p| list.append(gpa, p) catch {};
@@ -1826,7 +1856,8 @@ pub const FolderWindow = struct {
         defer freePaths(&sel);
         const which: Cmd = @fromBackingInt(@intCast(c_));
         switch (which) {
-            .none => {},
+            // The drop menu's entries go to `App.askDrop`'s target.
+            .none, .drop_move, .drop_copy, .drop_link => {},
             .open, .open_and_close => {
                 for (w.slots.items) |s| {
                     const e = &f.entries.items[s.entry];

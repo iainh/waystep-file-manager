@@ -90,7 +90,10 @@ real UDisks or polkit.
 ## Dragging
 
 Dragging icons onto a folder or another window moves them there, or
-copies them to another file system; Ctrl copies and Alt makes links. Drags
+copies them to another file system; Ctrl copies and Alt makes links.
+Dragging with the right button asks on the drop whether to move, copy or
+link them, as Tracker does; a right click without a drag opens the item's
+menu when the button comes up, or when it is held. Drags
 use Wayland drag and drop, so files can be dropped into other programs
 too. On a compositor without it, drags between the file manager's own
 windows are followed by hand.

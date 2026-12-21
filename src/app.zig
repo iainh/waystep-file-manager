@@ -72,6 +72,9 @@ pub const Cmd = enum(u32) {
     move_to,
     copy_to,
     link_to,
+    drop_move,
+    drop_copy,
+    drop_link,
     open_parent,
     open_disks,
     terminal,
@@ -90,6 +93,14 @@ pub const Drag = struct {
     paths: std.ArrayList([:0]u8) = .empty,
     /// Where the press was, in the origin's content coordinates.
     press: [2]i32,
+    /// Dragged with the right button: a drop asks what to do.
+    secondary: bool,
+};
+
+/// A right-button drop waiting on its menu: what to file, and where.
+const PendingDrop = struct {
+    paths: std.ArrayList([]const u8) = .empty,
+    dest: []const u8,
 };
 
 const Special = struct { path: []const u8, icon: []const u8 };
@@ -118,6 +129,7 @@ pub const App = struct {
     /// Windows a drag sprang open, each from the one before or from a
     /// window not sprung; closed again when the drag leaves them or ends.
     sprung: std.ArrayList(*FolderWindow) = .empty,
+    pending_drop: ?PendingDrop = null,
     /// The XDG user directories and their icons.
     special: std.ArrayList(Special) = .empty,
     /// Folders' own icons from their .directory files, by path (both
@@ -748,11 +760,11 @@ pub const App = struct {
 
     // ---- dragging ----
 
-    pub fn beginDrag(app: *App, origin: *FolderWindow, paths: []const []const u8, icon: ?*raster.Image, press: [2]i32) void {
+    pub fn beginDrag(app: *App, origin: *FolderWindow, paths: []const []const u8, icon: ?*raster.Image, press: [2]i32, secondary: bool) void {
         app.endDrag();
         // Windows an earlier drag from another program sprang open stay.
         app.sprung.clearRetainingCapacity();
-        var d: Drag = .{ .origin = origin, .press = press };
+        var d: Drag = .{ .origin = origin, .press = press, .secondary = secondary };
         for (paths) |p| d.paths.append(gpa, gpa.dupeSentinel(u8, p, 0) catch continue) catch {};
         app.drag = d;
         const uris = ops.uriList(paths);
@@ -766,6 +778,56 @@ pub const App = struct {
         app.endDrag();
         app.closeSprung();
         app.redrawAll();
+    }
+
+    /// A right-button drop on `w`: Tracker's menu of what to do with the
+    /// files, at the drop.
+    pub fn askDrop(app: *App, w: *FolderWindow, paths: []const []const u8, dest: []const u8, x: i32, y: i32) void {
+        const a = app.menus.alloc();
+        app.menus.close();
+        app.clearPendingDrop();
+        var pd: PendingDrop = .{ .dest = gpa.dupe(u8, dest) catch return };
+        for (paths) |p| pd.paths.append(gpa, gpa.dupe(u8, p) catch continue) catch {};
+        app.pending_drop = pd;
+        // A window the drag sprang open stays while its menu is up.
+        for (app.sprung.items, 0..) |x_, i| if (x_ == w) {
+            _ = app.sprung.orderedRemove(i);
+            break;
+        };
+        const items = a.dupe(menu.Item, &.{
+            .{ .label = "Move Here", .id = cmd(.drop_move) },
+            .{ .label = "Copy Here", .id = cmd(.drop_copy) },
+            .{ .label = "Make Link Here", .id = cmd(.drop_link) },
+            .{ .separator = true },
+            .{ .label = "Cancel", .id = cmd(.none) },
+        }) catch return;
+        app.menus.open(w.surface, .{ .anchor = .{ x, y, 1, 1 } }, items, 0, null, .{ .ctx = app, .choose = dropChosen, .dismissed = dropDismissed });
+    }
+
+    fn dropChosen(ctx: *anyopaque, id: usize, _: ?[]const u8) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        defer app.clearPendingDrop();
+        const pd = app.pending_drop orelse return;
+        const action: display.Action = switch (@as(Cmd, @fromBackingInt(@intCast(id)))) {
+            .drop_move => .move,
+            .drop_copy => .copy,
+            .drop_link => .link,
+            else => return,
+        };
+        app.dropFiles(pd.paths.items, pd.dest, action, true);
+    }
+
+    fn dropDismissed(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.clearPendingDrop();
+    }
+
+    fn clearPendingDrop(app: *App) void {
+        var pd = app.pending_drop orelse return;
+        for (pd.paths.items) |p| gpa.free(p);
+        pd.paths.deinit(gpa);
+        gpa.free(pd.dest);
+        app.pending_drop = null;
     }
 
     fn endDrag(app: *App) void {
