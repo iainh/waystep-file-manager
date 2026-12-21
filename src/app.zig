@@ -67,6 +67,7 @@ pub const Cmd = enum(u32) {
     keep_aligned,
     select_all,
     invert_selection,
+    resize_to_fit,
     open_parent,
     open_disks,
     terminal,

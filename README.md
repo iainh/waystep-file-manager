@@ -28,8 +28,8 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   (shared with GNOME and KDE file managers), Move to Trash, Restore and
   Empty Trash. Copies and moves run on a worker thread with a progress
   panel that asks what to do when a name is taken.
-- **Invert Selection** selects what was not selected, and no longer
-  what was.
+- **Selecting and sizing:** Invert Selection selects what was not
+  selected, and Resize to Fit sizes a window to its items.
 - **Get Info** shows size, dates, owner and permissions, which can be
   changed, and the application that opens the file. A picture dropped
   on a folder's icon there becomes the folder's icon, kept in its
@@ -61,6 +61,7 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
 | Ctrl+H | Show hidden files |
 | Ctrl+K | Clean Up |
 | Shift+Ctrl+I | Invert Selection |
+| Ctrl+Y | Resize to Fit |
 | Ctrl+R | Open a terminal here |
 | Menu, F10, right click | The item or window menu |
 

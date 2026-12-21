@@ -1644,6 +1644,7 @@ pub const FolderWindow = struct {
                 c.XKB_KEY_t => if (w.isTrash()) C.delete else C.trash,
                 c.XKB_KEY_a => .select_all,
                 c.XKB_KEY_I => .invert_selection,
+                c.XKB_KEY_y => .resize_to_fit,
                 c.XKB_KEY_1 => .view_icons,
                 c.XKB_KEY_2 => .view_mini,
                 c.XKB_KEY_3 => .view_list,
@@ -1916,6 +1917,7 @@ pub const FolderWindow = struct {
                     e.selected = !e.selected;
                 }
             },
+            .resize_to_fit => w.resizeToFit(),
             .open_parent => {
                 if (f.disks) return;
                 const parent: []const u8 = if (std.mem.eql(u8, f.path, "/")) Folder.disks_path else std.fs.path.dirname(f.path) orelse return;
@@ -1941,6 +1943,33 @@ pub const FolderWindow = struct {
         w.layout_dirty = true;
         w.layoutIfNeeded();
         w.revealSelection();
+    }
+
+    /// Tracker's Resize to Fit: the window takes the size of its items, as
+    /// far as the screen allows. Icons that were never moved keep their
+    /// rows, as a well that just holds them has room for as many columns.
+    fn resizeToFit(w: *FolderWindow) void {
+        w.layoutIfNeeded();
+        const g = w.geometry();
+        // The status bar, and in the list the column titles.
+        const chrome_h = w.height - g.viewport.h;
+        var width: i32 = 0;
+        if (w.state.view == .list) {
+            // The columns at their own widths, the name's not stretched.
+            for (w.columns(0)) |col| width += col.width;
+        } else width = w.extent_w - w.minScroll(false);
+        var height = w.extent_h - w.minScroll(true) + chrome_h;
+        width = @max(width, w.surface.min_w);
+        height = @max(height, w.surface.min_h);
+        if (w.surface.bounds) |b| {
+            const z = w.surface.zoom();
+            width = @min(width, @as(i32, @intFromFloat(@as(f32, @floatFromInt(b[0])) / z)));
+            height = @min(height, @as(i32, @intFromFloat(@as(f32, @floatFromInt(b[1])) / z)));
+        }
+        w.surface.resize(width, height);
+        w.width = width;
+        w.height = height;
+        w.layout_dirty = true;
     }
 
     /// Makes \"New Folder\" and starts renaming it, where the pointer is
@@ -2084,6 +2113,7 @@ pub const FolderWindow = struct {
             items.append(a, .{ .label = "Clean Up", .key = "Ctrl+K", .id = cmd(.clean_up) }) catch {};
             items.append(a, .{ .label = "Keep Aligned", .id = cmd(.keep_aligned), .check = w.state.aligned }) catch {};
         }
+        items.append(a, .{ .label = "Resize to Fit", .key = "Ctrl+Y", .id = cmd(.resize_to_fit) }) catch {};
         if (!f.disks) items.append(a, .{ .label = "Folder Info", .id = cmd(.folder_info) }) catch {};
         const go = a.dupe(menu.Item, &.{
             .{ .label = "Disks", .id = cmd(.open_disks) },
