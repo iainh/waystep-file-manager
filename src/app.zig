@@ -69,6 +69,9 @@ pub const Cmd = enum(u32) {
     select_matching,
     invert_selection,
     resize_to_fit,
+    move_to,
+    copy_to,
+    link_to,
     open_parent,
     open_disks,
     terminal,
@@ -562,10 +565,31 @@ pub const App = struct {
 
     // ---- navigation menus ----
 
+    /// A `nav` path for Move To, Copy To or Create Link In: the folder's
+    /// path after a letter for the command, as real paths start with "/".
+    pub fn filingNav(arena: std.mem.Allocator, which: Cmd, path: []const u8) []const u8 {
+        const tag: u8 = switch (which) {
+            .move_to => 'm',
+            .copy_to => 'c',
+            else => 'l',
+        };
+        return std.mem.concat(arena, u8, &.{ &.{tag}, path }) catch path;
+    }
+
     /// A folder's contents as menu entries, folders first, each folder
-    /// cascading into its own: Tracker's navigation menus.
-    fn navItems(ctx: *anyopaque, arena: std.mem.Allocator, path: []const u8) []const menu.Item {
+    /// cascading into its own: Tracker's navigation menus. A path from
+    /// `filingNav` lists only the folders, and choosing one files the
+    /// selection there.
+    fn navItems(ctx: *anyopaque, arena: std.mem.Allocator, nav: []const u8) []const menu.Item {
         const app: *App = @ptrCast(@alignCast(ctx));
+        if (nav.len == 0) return &.{};
+        const filing: ?Cmd = switch (nav[0]) {
+            'm' => .move_to,
+            'c' => .copy_to,
+            'l' => .link_to,
+            else => null,
+        };
+        const path = if (filing != null) nav[1..] else nav;
         const z = arena.dupeSentinel(u8, path, 0) catch return &.{};
         const dh = c.opendir(z.ptr) orelse return &.{};
         defer _ = c.closedir(dh);
@@ -576,7 +600,9 @@ pub const App = struct {
             if (name.len == 0 or name[0] == '.') continue;
             var pb: [std.fs.max_path_bytes]u8 = undefined;
             const full = ops.join(&pb, path, name);
-            found.append(arena, .{ .name = arena.dupe(u8, name) catch continue, .dir = ops.isDirectory(full) }) catch {};
+            const dir = ops.isDirectory(full);
+            if (filing != null and !dir) continue;
+            found.append(arena, .{ .name = arena.dupe(u8, name) catch continue, .dir = dir }) catch {};
         }
         std.mem.sort(Found, found.items, {}, struct {
             fn f(_: void, a: Found, b: Found) bool {
@@ -591,13 +617,14 @@ pub const App = struct {
             const full = arena.dupeSentinel(u8, ops.join(&pb, path, f.name), 0) catch continue;
             items.append(arena, .{
                 .label = f.name,
-                .id = cmd(.open_path),
+                .id = cmd(filing orelse .open_path),
                 .arg = full,
-                .nav = if (f.dir) full else null,
+                .nav = if (filing) |w| filingNav(arena, w, full) else if (f.dir) full else null,
                 .icon = app.smallIcon(full, f.dir),
             }) catch {};
         }
-        if (found.items.len > limit) items.append(arena, .{ .label = "More\u{2026}", .id = cmd(.open_path), .arg = path }) catch {};
+        if (filing != null and items.items.len == 0) items.append(arena, .{ .label = "(no folders)", .enabled = false }) catch {};
+        if (filing == null and found.items.len > limit) items.append(arena, .{ .label = "More\u{2026}", .id = cmd(.open_path), .arg = path }) catch {};
         return items.items;
     }
 
@@ -686,8 +713,9 @@ pub const App = struct {
 
     /// Files dropped on `dest`: moved within a file system and copied
     /// across, as Tracker does, or as the modifiers ask; into the Trash
-    /// when `dest` is it.
-    pub fn dropFiles(app: *App, paths: []const []const u8, dest: []const u8, action: display.Action) void {
+    /// when `dest` is it. A move chosen by name (`asked`), from Move To or
+    /// a drop's menu, moves across file systems too.
+    pub fn dropFiles(app: *App, paths: []const []const u8, dest: []const u8, action: display.Action, asked: bool) void {
         if (paths.len == 0) return;
         if (std.mem.eql(u8, dest, app.trash_files) or std.mem.eql(u8, dest, Folder.disks_path)) {
             if (std.mem.eql(u8, dest, app.trash_files)) app.startJob(.trash, paths, null);
@@ -700,6 +728,7 @@ pub const App = struct {
             .copy => .copy,
             .link => .link,
             .move => blk: {
+                if (asked) break :blk .move;
                 var a: c.struct_stat = undefined;
                 var b: c.struct_stat = undefined;
                 var sb: [std.fs.max_path_bytes]u8 = undefined;

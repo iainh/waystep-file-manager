@@ -1792,7 +1792,7 @@ pub const FolderWindow = struct {
                     parsed = ops.parseUriList(u);
                     for (parsed.items) |p| list.append(gpa, p) catch {};
                 }
-                w.app.dropFiles(list.items, dest, d.action);
+                w.app.dropFiles(list.items, dest, d.action, false);
                 return d.action;
             },
         }
@@ -1932,6 +1932,14 @@ pub const FolderWindow = struct {
             },
             .select_matching => panels.select(app, f.path),
             .resize_to_fit => w.resizeToFit(),
+            .move_to, .copy_to, .link_to => if (arg) |dest| {
+                if (sel.items.len == 0 or f.disks or w.isTrash()) return;
+                app.dropFiles(sel.items, dest, switch (which) {
+                    .move_to => .move,
+                    .copy_to => .copy,
+                    else => .link,
+                }, true);
+            },
             .open_parent => {
                 if (f.disks) return;
                 const parent: []const u8 = if (std.mem.eql(u8, f.path, "/")) Folder.disks_path else std.fs.path.dirname(f.path) orelse return;
@@ -2073,6 +2081,15 @@ pub const FolderWindow = struct {
             items.append(a, .{ .label = "Rename", .key = "F2", .id = cmd(.rename), .enabled = n == 1 }) catch {};
             items.append(a, .{ .label = "Duplicate", .key = "Ctrl+D", .id = cmd(.duplicate) }) catch {};
             items.append(a, .{ .label = "Make Link", .key = "Ctrl+L", .id = cmd(.make_link) }) catch {};
+            // Tracker's Move To menus: file the selection anywhere without
+            // opening the windows on the way.
+            for ([_]struct { []const u8, Cmd }{ .{ "Move To", .move_to }, .{ "Copy To", .copy_to }, .{ "Make Link In", .link_to } }) |m| {
+                const places = a.dupe(menu.Item, &.{
+                    .{ .label = "Home", .id = cmd(m[1]), .arg = app.home, .nav = App.filingNav(a, m[1], app.home), .icon = app.folderIcon(app.home, 32) },
+                    .{ .label = "File System", .id = cmd(m[1]), .arg = "/", .nav = App.filingNav(a, m[1], "/"), .icon = app.icons.get("drive-harddisk", 32) },
+                }) catch &.{};
+                items.append(a, .{ .label = m[0], .sub = places }) catch {};
+            }
             items.append(a, .{ .label = "Cut", .key = "Ctrl+X", .id = cmd(.cut) }) catch {};
             items.append(a, .{ .label = "Copy", .key = "Ctrl+C", .id = cmd(.copy) }) catch {};
             if (sole) |e| if (e.isDir()) {

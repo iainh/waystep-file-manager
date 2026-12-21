@@ -19,7 +19,9 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   window, so the drag can go on into it; windows opened this way close
   again when the drag goes back out of them or ends.
 - **Tracker's navigation menus:** the path button and the Contents and Go
-  entries cascade through folders without opening windows.
+  entries cascade through folders without opening windows, and an item's
+  Move To, Copy To and Make Link In menus file it in any folder they
+  reach.
 - **NeXT-style windows:** the items reach the window's edges, with the
   scroller on the left when they overflow, and a status bar with the
   path button, item count and free space.
