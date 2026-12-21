@@ -66,6 +66,7 @@ pub const Cmd = enum(u32) {
     clean_up,
     keep_aligned,
     select_all,
+    invert_selection,
     open_parent,
     open_disks,
     terminal,

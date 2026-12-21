@@ -1643,6 +1643,7 @@ pub const FolderWindow = struct {
                 c.XKB_KEY_v => .paste,
                 c.XKB_KEY_t => if (w.isTrash()) C.delete else C.trash,
                 c.XKB_KEY_a => .select_all,
+                c.XKB_KEY_I => .invert_selection,
                 c.XKB_KEY_1 => .view_icons,
                 c.XKB_KEY_2 => .view_mini,
                 c.XKB_KEY_3 => .view_list,
@@ -1909,6 +1910,12 @@ pub const FolderWindow = struct {
             .select_all => {
                 for (w.slots.items) |s| f.entries.items[s.entry].selected = true;
             },
+            .invert_selection => {
+                for (w.slots.items) |s| {
+                    const e = &f.entries.items[s.entry];
+                    e.selected = !e.selected;
+                }
+            },
             .open_parent => {
                 if (f.disks) return;
                 const parent: []const u8 = if (std.mem.eql(u8, f.path, "/")) Folder.disks_path else std.fs.path.dirname(f.path) orelse return;
@@ -2054,6 +2061,7 @@ pub const FolderWindow = struct {
         }
         if (w.isTrash()) items.append(a, .{ .label = "Empty Trash", .id = cmd(.empty_trash), .enabled = !app.trash.isEmpty() }) catch {};
         items.append(a, .{ .label = "Select All", .key = "Ctrl+A", .id = cmd(.select_all) }) catch {};
+        items.append(a, .{ .label = "Invert Selection", .key = "Shift+Ctrl+I", .id = cmd(.invert_selection) }) catch {};
         const views = a.dupe(menu.Item, &.{
             .{ .label = "Icons", .key = "Ctrl+1", .id = cmd(.view_icons), .check = v == .icons },
             .{ .label = "Mini Icons", .key = "Ctrl+2", .id = cmd(.view_mini), .check = v == .mini },
