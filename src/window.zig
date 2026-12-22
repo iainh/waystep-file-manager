@@ -501,7 +501,7 @@ pub const FolderWindow = struct {
             .header = header,
             .vbar = if (w.vbar_shown) .{ .x = 0, .y = 0, .w = scroller_w, .h = well.h } else null,
             .status = .{ .x = 0, .y = sy, .w = W, .h = status_h },
-            .path_button = .{ .x = 3, .y = sy + 3, .w = scroller_w + 14, .h = status_h - 6 },
+            .path_button = .{ .x = 3, .y = sy + 3, .w = scroller_w + 18, .h = status_h - 6 },
             .hbar = if (w.hbar_shown) .{ .x = W - hbar_w - 3, .y = sy + 3 + @divTrunc(status_h - 6 - scroller_w, 2), .w = hbar_w, .h = scroller_w } else null,
         };
     }
