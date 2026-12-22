@@ -864,7 +864,7 @@ pub const FolderWindow = struct {
         if (g.vbar) |r| ui.paintScroller(cv, pal, r, .vertical, w.scroll_y - w.minScroll(true), vp.h, w.extent_h - w.minScroll(true), w.heldArrow(true));
         w.paintStatus(frame, g);
         if (w.rename) |*r| {
-            const fr = w.renameRect(g);
+            const fr = w.renameRect(g, false);
             r.field.rect = fr;
             ui.look.textField(cv, pal, &r.field, .{ .focused = true });
         }
@@ -1131,18 +1131,38 @@ pub const FolderWindow = struct {
         return if (a.vertical == vertical) a.arrow else .none;
     }
 
-    /// The rename field, over the name, in window coordinates.
-    fn renameRect(w: *const FolderWindow, g: Geometry) Rect {
-        const fh: i32 = @intCast(w.app.style.normal().height);
+    /// The rename field, over the name, in window coordinates. As in
+    /// Tracker, it fits the text and grows with it, centred under an
+    /// icon, up to 30 ems wide, or to the Name column's edge in the
+    /// list; past that the text scrolls. `widest` gives the width it may
+    /// grow to.
+    fn renameRect(w: *const FolderWindow, g: Geometry, widest: bool) Rect {
+        const f = w.app.style.normal();
         const r = w.rename orelse return .{};
         const e = w.folder.find(r.name) orelse return .{};
         const idx = (@intFromPtr(e) - @intFromPtr(w.folder.entries.items.ptr)) / @sizeOf(Entry);
         const slot = w.slotOf(idx) orelse return .{};
         const lr = w.itemRects(w.slots.items[slot], false).label;
-        const fw = @max(140, ui.textWidth(w.app.style.normal(), r.field.text.items) + 24);
-        const cx = lr.x + @divTrunc(lr.w, 2);
-        const x = if (w.state.view == .icons) cx - @divTrunc(fw, 2) else lr.x - 2;
-        return .{ .x = x + g.viewport.x - w.scroll_x, .y = lr.y - 2 + g.viewport.y - w.scroll_y, .w = fw, .h = fh + 6 };
+        const x0 = lr.x - 2;
+        const max_w = if (w.state.view == .list) w.columns(g.viewport.w)[0].width - 2 - x0 else @min(30 * ui.textWidth(f, "M"), g.viewport.w);
+        // The field's inset on each side, and a pixel for the cursor;
+        // an empty name keeps an em's room.
+        const pad = 2 * (r.field.offsetWidth() + 1) + 1;
+        const text_w = @max(ui.textWidth(f, "M"), ui.textWidth(f, r.field.text.items));
+        const fw = if (widest) max_w else @min(max_w, text_w + pad);
+        const vp = g.viewport;
+        const cx = lr.x + @divTrunc(lr.w, 2) + vp.x - w.scroll_x;
+        // Centred under an icon, inside the window.
+        const x = if (w.state.view == .icons) @max(vp.x, @min(cx - @divTrunc(fw, 2), vp.x + vp.w - fw)) else x0 + vp.x - w.scroll_x;
+        return .{ .x = x, .y = lr.y - 2 + g.viewport.y - w.scroll_y, .w = fw, .h = @as(i32, @intCast(f.height)) + 6 };
+    }
+
+    /// Sizes the rename field to its text, or to the `widest` it may
+    /// grow to while an edit is made, so the text scrolls only once the
+    /// field cannot grow.
+    fn sizeRename(w: *FolderWindow, widest: bool) void {
+        const r = &(w.rename orelse return);
+        r.field.rect = w.renameRect(w.geometry(), widest);
     }
 
     // ---- scrollers ----
@@ -1353,15 +1373,19 @@ pub const FolderWindow = struct {
         if (w.folder.disks or w.isTrash()) return;
         w.cancelRename();
         const z = gpa.dupeSentinel(u8, name, 0) catch return;
-        var field = ui.TextField.init(w.app.style.normal(), .{ .w = 140, .h = @as(i32, @intCast(w.app.style.normal().height)) + 6 });
+        var field = ui.TextField.init(w.app.style.normal(), .{ .h = @as(i32, @intCast(w.app.style.normal().height)) + 6 });
         field.setText(gpa, name) catch {};
+        w.rename = .{ .name = z, .field = field };
         // The name without its extension, as Tracker selects it.
         var stem = name.len;
         if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| if (dot > 0) {
             stem = dot;
         };
-        field.select(0, stem);
-        w.rename = .{ .name = z, .field = field };
+        const f = &w.rename.?.field;
+        f.select(0, stem);
+        // Scrolled to the start, as Tracker shows a long name.
+        f.view_position = 0;
+        w.sizeRename(false);
         if (w.folder.find(name)) |e| {
             const idx = (@intFromPtr(e) - @intFromPtr(w.folder.entries.items.ptr)) / @sizeOf(Entry);
             if (w.slotOf(idx)) |s| w.reveal(s);
@@ -1429,6 +1453,8 @@ pub const FolderWindow = struct {
             c.XKB_KEY_Escape => return w.cancelRename(),
             else => {},
         }
+        w.sizeRename(true);
+        defer w.sizeRename(false);
         const result = r.field.key(gpa, .fromKeysym(k.sym, k.utf8), .{ .shift = k.mods.shift, .ctrl = k.mods.ctrl }) catch return;
         switch (result) {
             .copy, .cut => |what| {
@@ -1451,7 +1477,9 @@ pub const FolderWindow = struct {
         const r = &(w.rename orelse return);
         // A name is one line.
         const line = std.mem.sliceTo(data, '\n');
+        w.sizeRename(true);
         r.field.paste(gpa, std.mem.trim(u8, line, "\r")) catch {};
+        w.sizeRename(false);
         w.surface.redraw();
     }
 
