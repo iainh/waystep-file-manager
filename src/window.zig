@@ -115,9 +115,10 @@ const Rename = struct {
 /// A list view column.
 const Column = struct { title: []const u8, key: folder_mod.SortKey, width: i32 };
 /// The list's columns' titles, and their widths until set by hand; the
-/// name's stretches to fill the window.
+/// name's stretches to fill the window. A new window has room for them
+/// and the vertical scroller.
 const column_titles = [4][]const u8{ "Name", "Size", "Modified", "Kind" };
-const column_widths = [4]i32{ 180, 80, 150, 150 };
+const column_widths = [4]i32{ 180 - scroller_w, 80, 150, 150 };
 /// The narrowest a column can be dragged.
 const min_column = 40;
 /// How near a column title's edge the pointer grabs it.
