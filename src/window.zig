@@ -625,7 +625,7 @@ pub const FolderWindow = struct {
         w.index = ui.SpatialIndex.build(gpa, bounds, 2 * @max(m.cell_w, 64), 2 * m.cell_h) catch .empty;
     }
 
-    /// A slot's rects, as `itemRects` gives them for it unselected.
+    /// A slot's rects, as `itemRects` gives them with its name cut short.
     fn cachedRects(w: *FolderWindow, slot: usize) ItemRects {
         if (slot >= w.rects.items.len) return w.itemRects(w.slots.items[slot], false);
         const r = &w.rects.items[slot];
@@ -754,12 +754,18 @@ pub const FolderWindow = struct {
     };
 
     /// A large icon's name, wrapped as Dolphin wraps it onto the lines its
-    /// cell has room for; a selected icon shows the whole name.
-    fn nameLines(w: *const FolderWindow, name: []const u8, selected: bool) wrap.Label {
-        return wrap.wrap(Measure{ .f = w.app.style.normal() }, name, w.metrics().cell_w - 6, if (selected) wrap.max_lines else label_lines);
+    /// cell has room for, or shown `whole`.
+    fn nameLines(w: *const FolderWindow, name: []const u8, whole: bool) wrap.Label {
+        return wrap.wrap(Measure{ .f = w.app.style.normal() }, name, w.metrics().cell_w - 6, if (whole) wrap.max_lines else label_lines);
     }
 
-    fn itemRects(w: *const FolderWindow, s: Slot, selected: bool) ItemRects {
+    /// Whether an entry's name shows whole, over its neighbours: when it
+    /// alone is selected, as several would lie over each other.
+    fn showsWhole(w: *const FolderWindow, e: *const Entry) bool {
+        return e.selected and w.folder.selectedCount() == 1;
+    }
+
+    fn itemRects(w: *const FolderWindow, s: Slot, whole: bool) ItemRects {
         const m = w.metrics();
         const fnt = w.app.style.normal();
         const fh: i32 = @intCast(fnt.height);
@@ -768,7 +774,7 @@ pub const FolderWindow = struct {
         switch (w.state.view) {
             .icons => {
                 const icon: Rect = .{ .x = s.x + @divTrunc(m.cell_w - m.icon, 2), .y = s.y + 4, .w = m.icon, .h = m.icon };
-                const lab = w.nameLines(name, selected);
+                const lab = w.nameLines(name, whole);
                 const lw = lab.width(Measure{ .f = fnt });
                 const lh = @as(i32, @intCast(lab.n)) * fh;
                 const label: Rect = .{ .x = s.x + @divTrunc(m.cell_w - lw, 2) - 2, .y = s.y + 4 + m.icon + 3, .w = lw + 4, .h = lh + 2 };
@@ -776,7 +782,7 @@ pub const FolderWindow = struct {
             },
             .mini => {
                 const icon: Rect = .{ .x = s.x + 2, .y = s.y + @divTrunc(m.cell_h - m.icon, 2), .w = m.icon, .h = m.icon };
-                const lw = @min(tw, if (selected) m.cell_w * 3 else m.cell_w - m.icon - 10);
+                const lw = @min(tw, if (whole) m.cell_w * 3 else m.cell_w - m.icon - 10);
                 const label: Rect = .{ .x = s.x + m.icon + 4, .y = s.y + @divTrunc(m.cell_h - fh - 2, 2), .w = lw + 4, .h = fh + 2 };
                 return .{ .icon = icon, .label = label, .row = .{ .x = s.x, .y = s.y, .w = m.cell_w, .h = m.cell_h } };
             },
@@ -803,7 +809,7 @@ pub const FolderWindow = struct {
                 const s = w.slots.items[i];
                 const e = &w.folder.entries.items[s.entry];
                 if (e.selected != selected_pass) continue;
-                const r = if (e.selected) w.itemRects(s, true) else w.cachedRects(i);
+                const r = if (w.showsWhole(e)) w.itemRects(s, true) else w.cachedRects(i);
                 if (w.state.view == .list) {
                     if (r.row.contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = r.label.contains(.{ .x = x, .y = y }) };
                     continue;
@@ -908,14 +914,15 @@ pub const FolderWindow = struct {
         const px: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(m.icon)) * frame.scale));
         const cols = w.columns(vp.w);
         const in_view = w.slotsIn(.{ .x = w.scroll_x, .y = w.scroll_y, .w = vp.w, .h = vp.h });
-        // Selected icons last, so their whole names lie over their neighbours.
+        // Selected icons last, so a whole name lies over its neighbours.
         for ([_]bool{ false, true }) |selected_pass| for (in_view) |si| {
             const s = w.slots.items[si];
             const e = &w.folder.entries.items[s.entry];
             if (e.selected != selected_pass) continue;
             // A name being renamed shows in its field, on one line.
             const renaming = if (w.rename) |rn| std.mem.eql(u8, rn.name, e.name) else false;
-            const r = if (e.selected and !renaming) w.itemRects(s, true) else w.cachedRects(si);
+            const whole = w.showsWhole(e);
+            const r = if (whole and !renaming) w.itemRects(s, true) else w.cachedRects(si);
             // Skip what is out of sight (a selected name may be wider).
             const reach = if (w.state.view == .list) 0 else m.cell_w;
             if (s.x + ox + r.row.w + reach < vp.x or s.x + ox - reach > vp.x + vp.w) continue;
@@ -948,7 +955,7 @@ pub const FolderWindow = struct {
                 const col = if (is_target) pal.white else if (e.cut) pal.dark_gray else pal.black;
                 if (w.state.view == .icons) {
                     // Each line centred under the icon.
-                    const lab = w.nameLines(e.name, e.selected);
+                    const lab = w.nameLines(e.name, whole);
                     for (0..lab.n) |i| {
                         const t = lab.line(i);
                         const tx = lr.x + 2 + @divTrunc(lr.w - 4 - ui.textWidth(fnt, t), 2);

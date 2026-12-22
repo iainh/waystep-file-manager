@@ -11,8 +11,8 @@ drawn it, built with WayStep's port of WINGs and written in Zig.
   A folder renamed or moved keeps all that, and its open window follows
   it; one put in the Trash or deleted closes its window.
 - **Three views:** large icons (with thumbnails of pictures, and names
-  wrapped onto two lines, or all of a selected one's), mini icons and a
-  list with sortable columns.
+  wrapped onto two lines, or all of the name when one alone is
+  selected), mini icons and a list with sortable columns.
 - **Icons stay where they are put.** Moving an icon fixes every icon's
   place; with Keep Aligned (on by default) a dropped icon snaps to the
   nearest grid cell, or the next free one when that is taken. Clean Up
