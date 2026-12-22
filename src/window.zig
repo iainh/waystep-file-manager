@@ -1108,7 +1108,11 @@ pub const FolderWindow = struct {
                 const v = frame.canvas().view(.{ .x = @max(x, h.x), .y = h.y, .w = @min(x + cw, h.x + h.w) - @max(x, h.x), .h = h.h });
                 ui.look.face(v, pal, .{ .x = x - @max(x, h.x), .y = 0, .w = cw, .h = h.h }, if (w.sort.key == col.key) .pushed else .normal, .vertical);
             }
-            cv.text(fnt, .{ .x = x + 6, .y = h.y + @divTrunc(h.h - fh, 2) }, pal.black, col.title);
+            // Over its column's text: sizes are on the right, where the
+            // sort order's arrow comes after the title.
+            const sorted: i32 = if (w.sort.key == col.key) 12 else 0;
+            const tx = if (col.key == .size) @max(x + 6, x + cw - 8 - sorted - ui.textWidth(fnt, col.title)) else x + 6;
+            cv.text(fnt, .{ .x = tx, .y = h.y + @divTrunc(h.h - fh, 2) }, pal.black, col.title);
             if (w.sort.key == col.key) {
                 // The sort order's arrow.
                 const ax: f32 = @floatFromInt(x + cw - 14);
