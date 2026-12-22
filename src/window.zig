@@ -984,7 +984,9 @@ pub const FolderWindow = struct {
             // The name.
             if (!renaming) {
                 var nb: [256]u8 = undefined;
-                const shown = ui.fit(fnt, e.name, lr.w - 4, &nb);
+                // Cut in the middle, as under a large icon, to keep the
+                // extension in sight.
+                const shown = if (ui.textWidth(fnt, e.name) <= lr.w - 4) e.name else wrap.elideMiddle(Measure{ .f = fnt }, e.name, lr.w - 4, &nb);
                 const col = if (is_target) pal.white else if (e.cut) pal.dark_gray else pal.black;
                 if (w.state.view == .icons) {
                     // Each line centred under the icon.

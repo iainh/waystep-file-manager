@@ -118,7 +118,7 @@ fn trimEnd(s: []const u8) []const u8 {
 }
 
 /// `s` with characters taken from its middle for "…" until it fits.
-fn elideMiddle(m: anytype, s: []const u8, max_w: i32, buf: *[256]u8) []const u8 {
+pub fn elideMiddle(m: anytype, s: []const u8, max_w: i32, buf: *[256]u8) []const u8 {
     const dots = "\u{2026}";
     // Where each character starts.
     var starts: [256]usize = undefined;
