@@ -53,6 +53,12 @@ const spring_delay_ms = 700;
 const menu_hold_ms = 400;
 /// The lines a large icon's name may take, as in Plasma's folder view.
 const label_lines = 2;
+/// The most room a thumbnail takes: wider than an icon, so a landscape
+/// picture is not a sliver, and as high as icons' artwork, which leaves
+/// `thumb_foot` pixels clear below it.
+const thumb_w = 64;
+const thumb_h = 44;
+const thumb_foot = 4;
 
 /// How a view lays out an item.
 const Metrics = struct {
@@ -815,7 +821,7 @@ pub const FolderWindow = struct {
                     continue;
                 }
                 if (r.label.contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = true };
-                if (r.icon.contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = false };
+                if (w.imageRect(e, r.icon).contains(.{ .x = x, .y = y })) return .{ .slot = i, .on_label = false };
             }
         }
         return null;
@@ -886,14 +892,39 @@ pub const FolderWindow = struct {
     /// The image an entry shows: its thumbnail when it is a picture shown
     /// large, else its icon.
     fn imageFor(w: *FolderWindow, e: *const Entry, px: u32) struct { img: *raster.Image, thumb: bool } {
-        const app = w.app;
-        if (w.state.view == .icons and !w.folder.disks and e.kind == .file) {
-            if (e.mime) |m| if (std.mem.startsWith(u8, m, "image/") and e.size > 0 and e.size < 64 << 20) {
-                var pb: [std.fs.max_path_bytes]u8 = undefined;
-                if (app.thumbFor(w.folder.pathOf(e.name, &pb), e.mtime)) |t| return .{ .img = t, .thumb = true };
-            };
+        if (w.thumbOf(e)) |t| return .{ .img = t, .thumb = true };
+        return .{ .img = w.app.iconFor(w.folder, e, px), .thumb = false };
+    }
+
+    /// The thumbnail an entry shows, when it is a picture shown large and
+    /// its thumbnail has been made.
+    fn thumbOf(w: *FolderWindow, e: *const Entry) ?*raster.Image {
+        if (w.state.view != .icons or w.folder.disks or e.kind != .file) return null;
+        const m = e.mime orelse return null;
+        if (!std.mem.startsWith(u8, m, "image/") or e.size == 0 or e.size >= 64 << 20) return null;
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        return w.app.thumbFor(w.folder.pathOf(e.name, &pb), e.mtime);
+    }
+
+    /// Where a thumbnail goes in an item's icon rect: its own shape,
+    /// standing where the icons beside it stand.
+    fn thumbRect(img: *const raster.Image, icon: Rect) Rect {
+        const iw: i32 = @intCast(img.width);
+        const ih: i32 = @intCast(img.height);
+        var dw: i32 = thumb_w;
+        var dh: i32 = @max(1, @divTrunc(thumb_w * ih, iw));
+        if (dh > thumb_h) {
+            dh = thumb_h;
+            dw = @max(1, @divTrunc(thumb_h * iw, ih));
         }
-        return .{ .img = app.iconFor(w.folder, e, px), .thumb = false };
+        return .{ .x = icon.x + @divTrunc(icon.w - dw, 2), .y = icon.y + icon.h - thumb_foot - dh, .w = dw, .h = dh };
+    }
+
+    /// An entry's icon rect, widened to its thumbnail when that is wider.
+    fn imageRect(w: *FolderWindow, e: *const Entry, icon: Rect) Rect {
+        const t = thumbRect(w.thumbOf(e) orelse return icon, icon);
+        const x = @min(icon.x, t.x);
+        return .{ .x = x, .y = icon.y, .w = @max(icon.x + icon.w, t.x + t.w) - x, .h = icon.h };
     }
 
     fn paintItems(w: *FolderWindow, frame: *ui.Paint, g: Geometry) void {
@@ -936,9 +967,10 @@ pub const FolderWindow = struct {
                 fillIn(frame.canvas(), vp, r.row.x + ox, r.row.y + oy, @max(r.row.w, vp.w + w.scroll_x), r.row.h, lit_back);
             } else if (lit) {
                 // A box behind the icon and its name.
-                const bx = @min(ir.x, lr.x) - 3;
+                const pr = w.imageRect(e, ir);
+                const bx = @min(pr.x, lr.x) - 3;
                 const by = @min(ir.y, lr.y) - 3;
-                const bw = @max(ir.x + ir.w, lr.x + lr.w) + 3 - bx;
+                const bw = @max(pr.x + pr.w, lr.x + lr.w) + 3 - bx;
                 const bh = @max(ir.y + ir.h, lr.y + lr.h) + 2 - by;
                 fillIn(frame.canvas(), vp, bx, by, bw, bh, lit_back);
                 const edge = if (is_target) pal.black else pal.selection_edge;
@@ -978,8 +1010,9 @@ pub const FolderWindow = struct {
             for (moved.items) |s| {
                 const e = &w.folder.entries.items[s.entry];
                 const r = w.itemRects(s, false);
-                const img = w.imageFor(e, px).img;
-                frame.drawImage(cv, app.shaded(img, false), .{ .x = r.icon.x + ox, .y = r.icon.y + oy, .w = r.icon.w, .h = r.icon.h });
+                const im = w.imageFor(e, px);
+                const ir: Rect = .{ .x = r.icon.x + ox, .y = r.icon.y + oy, .w = r.icon.w, .h = r.icon.h };
+                frame.drawImage(cv, app.shaded(im.img, false), if (im.thumb) thumbRect(im.img, ir) else ir);
             }
         };
         if (w.band) |b| {
@@ -1005,14 +1038,12 @@ pub const FolderWindow = struct {
         if (lit) img = app.shaded(img, true) else if (e.cut) img = app.shaded(img, false);
         if (im.thumb) {
             // Pictures keep their shape, in a thin frame.
-            const iw: i32 = @intCast(img.width);
-            const ih: i32 = @intCast(img.height);
-            var dw = size;
-            var dh = size;
-            if (iw > ih) dh = @max(1, @divTrunc(size * ih, iw)) else dw = @max(1, @divTrunc(size * iw, ih));
-            const x = r.x + @divTrunc(size - dw, 2);
-            const y = r.y + size - dh;
-            frame.drawImage(cv, img, .{ .x = x, .y = y, .w = dw, .h = dh });
+            const t = thumbRect(img, r);
+            const x = t.x;
+            const y = t.y;
+            const dw = t.w;
+            const dh = t.h;
+            frame.drawImage(cv, img, t);
             const k = cv.clip orelse return;
             const clip: Rect = .{ .x = k.x0, .y = k.y0, .w = k.x1 - k.x0, .h = k.y1 - k.y0 };
             const col = pal.dark_gray;
@@ -1317,7 +1348,7 @@ pub const FolderWindow = struct {
             const hit = if (w.state.view == .list)
                 r.row.y + r.row.h > y0 and r.row.y < y1 and x0 < r.label.x + r.label.w
             else
-                intersects(r.icon, x0, y0, x1, y1) or intersects(r.label, x0, y0, x1, y1);
+                intersects(w.imageRect(&w.folder.entries.items[s.entry], r.icon), x0, y0, x1, y1) or intersects(r.label, x0, y0, x1, y1);
             if (hit) w.folder.entries.items[s.entry].selected = true;
         }
         w.surface.redraw();
