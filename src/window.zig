@@ -206,7 +206,8 @@ pub const FolderWindow = struct {
         var st = app.states.load(path);
         f.show_hidden = st.hidden;
         f.typeAll(&app.db);
-        const view_default: [2]i32 = if (disks) .{ 420, 200 } else .{ 560, 380 };
+        // The Disks window holds two rows of four.
+        const view_default: [2]i32 = if (disks) .{ 420, 230 } else .{ 560, 380 };
         const width = if (st.width >= 200) st.width else view_default[0];
         const height = if (st.height >= 120) st.height else view_default[1];
         w.* = .{
