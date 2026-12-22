@@ -719,9 +719,9 @@ pub const Panel = struct {
         var l = try u.layout(.{ .w = p.width, .h = p.height }, .{ .inset = .{ .px = 14 }, .spacing = .{ .px = 8 } });
         const head = try l.row(l.root, .{ .spacing = .{ .px = 12 } });
         const icon = try l.leaf(head, .fixed(48), .fixed(48), .{ .@"align" = .start });
-        const text = try l.column(head, .{ .expand = true, .spacing = .none });
-        const title = try l.label(text, j.title(), .title, .{});
         const asking = phase == .asking;
+        const text = try l.column(head, .{ .expand = true, .spacing = if (asking) .{ .px = 6 } else .none });
+        const title = try l.label(text, j.title(), .title, .{});
         var mb: [600]u8 = undefined;
         const msg: []const u8 = if (asking) blk: {
             const name = std.fs.path.basename(con_buf[0..con_len]);
@@ -755,7 +755,10 @@ pub const Panel = struct {
         u.label(l.rect(title), j.title(), .{ .font = u.theme.title });
         if (asking) {
             u.label(l.rect(detail), msg, .{ .wrap = true });
-            _ = u.checkBox(Id.of("all", 0), l.rect(for_all.?), "Do this for all", &jp.for_all);
+            // Under the question, whose text starts 4 pixels into its label.
+            var all_r = l.rect(for_all.?);
+            all_r.x += 4;
+            _ = u.checkBox(Id.of("all", 0), all_r, "Do this for all", &jp.for_all);
             for (choices, 0..) |ch, i| {
                 const id = Id.of("answer", i);
                 const at = l.rect(answers[i]);
