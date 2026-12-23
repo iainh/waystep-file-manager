@@ -417,18 +417,9 @@ pub const Panel = struct {
         paintRule(u, l.rect(head.rule));
         u.label(l.rect(text), message, .{ .wrap = true });
         u.label(l.rect(prompt), "Passphrase:", .{ .color = if (k.busy) pal.disabled else null });
-        if (k.busy) {
-            u.focus = null;
-            if (u.painting()) {
-                const r = l.rect(field);
-                u.fill(r, pal.gray);
-                u.canvas().outline(r, pal.shade);
-            }
-        } else {
-            // The field has the keyboard while it takes the passphrase.
-            u.focus = passphrase_id;
-            if (try u.textField(passphrase_id, &k.field, l.rect(field), .{}) == .submitted) p.submitUnlock();
-        }
+        // The field has the keyboard while it takes the passphrase.
+        u.focus = passphrase_id;
+        if (try u.textField(passphrase_id, &k.field, l.rect(field), .{ .enabled = !k.busy }) == .submitted) p.submitUnlock();
         const shown = if (k.busy) "Unlocking\u{2026}" else k.status;
         const red: ui.Color = .{ .r = 0xb0, .g = 0x10, .b = 0x10 };
         u.label(l.rect(status), shown, .{ .wrap = true, .color = if (k.busy) null else red });
