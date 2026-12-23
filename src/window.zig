@@ -938,7 +938,7 @@ pub const FolderWindow = struct {
         if (w.folder.err) |msg| {
             var mb: [300]u8 = undefined;
             const s = std.fmt.bufPrint(&mb, "This folder cannot be read: {s}.", .{msg}) catch "This folder cannot be read.";
-            ui.paintText(cv, fnt, vp.x + 10, vp.y + 20, vp.w - 20, .center, pal.dark_gray, true, s);
+            ui.paintText(cv, fnt, vp.x + 10, vp.y + 20, vp.w - 20, .center, pal.secondary, true, s);
             return;
         }
         const ox = vp.x - w.scroll_x;

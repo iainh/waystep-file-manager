@@ -593,7 +593,7 @@ pub const Panel = struct {
         in.icon_rect = l.rect(head.icon);
         u.image(if (in.drop_over) app.shaded(in.icon, true) else in.icon, in.icon_rect);
         u.label(l.rect(head.title), if (name.len == 0) "/" else name, .{ .font = u.theme.title });
-        u.label(l.rect(head.sub.?), p.kind(), .{ .color = pal.dark_gray });
+        u.label(l.rect(head.sub.?), p.kind(), .{ .color = pal.secondary });
         paintRule(u, l.rect(head.rule));
         for (facts[0..nf], fact_cells[0..nf]) |f, cells| {
             u.label(l.rect(cells[0]), f.label, .{ .font = bold, .alignment = .right });
@@ -797,7 +797,7 @@ pub const Panel = struct {
             std.fmt.bufPrint(&sb, "{s} of {s}", .{ folder_mod.formatSize(&s1, done_b), folder_mod.formatSize(&s2, total_b) }) catch ""
         else
             std.fmt.bufPrint(&sb, "{d} of {d} items", .{ done_f, total_f }) catch "";
-        u.label(l.rect(count.?), status, .{ .font = u.theme.small, .color = pal.dark_gray });
+        u.label(l.rect(count.?), status, .{ .font = u.theme.small, .color = pal.secondary });
         if (u.button(Id.of("stop", 0), l.rect(stop.?), "Stop", .{})) j.cancel();
     }
 };
