@@ -349,13 +349,6 @@ pub const Panel = struct {
         return row;
     }
 
-    /// The button Return presses, with a ring around it.
-    fn defaultButton(u: *Ui, id: Id, r: Rect, label: []const u8, enabled: bool) bool {
-        const clicked = u.button(id, r, label, .{ .enabled = enabled });
-        if (u.painting()) ui.look.button(u.canvas(), &u.theme, r, .{ .enabled = enabled, .pressed = u.pushed(id, r), .default = true }, label);
-        return clicked;
-    }
-
     fn alertIcon(p: *Panel) ?*raster.Image {
         return p.app.icons.get("dialog-warning", 96) orelse p.app.icons.get("system-file-manager", 96);
     }
@@ -381,7 +374,7 @@ pub const Panel = struct {
         for (a.buttons.items[0..n], 0..) |label, i| {
             const id = Id.of("alert", i);
             const at = l.rect(buttons[i]);
-            if (if (i + 1 == n) defaultButton(u, id, at, label, true) else u.button(id, at, label, .{})) p.chooseAlert(i);
+            if (u.button(id, at, label, .{ .default = i + 1 == n })) p.chooseAlert(i);
         }
     }
 
@@ -424,7 +417,7 @@ pub const Panel = struct {
         const red: ui.Color = .{ .r = 0xb0, .g = 0x10, .b = 0x10 };
         u.label(l.rect(status), shown, .{ .wrap = true, .color = if (k.busy) null else red });
         if (u.button(Id.of("unlock-cancel", 0), l.rect(cancel), "Cancel", .{})) p.closeSoon();
-        if (defaultButton(u, Id.of("unlock-ok", 0), l.rect(ok), "Unlock", !k.busy and k.field.text.items.len > 0)) p.submitUnlock();
+        if (u.button(Id.of("unlock-ok", 0), l.rect(ok), "Unlock", .{ .enabled = !k.busy and k.field.text.items.len > 0, .default = true })) p.submitUnlock();
     }
 
     // ---- selecting by name ----
@@ -458,7 +451,7 @@ pub const Panel = struct {
         _ = u.checkBox(Id.of("fold", 0), l.rect(fold), "Ignore case", &s.fold);
         _ = u.checkBox(Id.of("invert", 0), l.rect(invert), "Invert", &s.invert);
         if (u.button(Id.of("select-cancel", 0), l.rect(cancel), "Cancel", .{})) p.closeSoon();
-        if (defaultButton(u, Id.of("select-ok", 0), l.rect(ok), "Select", s.field.text.items.len > 0)) p.submitSelect();
+        if (u.button(Id.of("select-ok", 0), l.rect(ok), "Select", .{ .enabled = s.field.text.items.len > 0, .default = true })) p.submitSelect();
     }
 
     /// Selects in the folder's window, if it is still open, and closes.
@@ -753,7 +746,7 @@ pub const Panel = struct {
             for (choices, 0..) |ch, i| {
                 const id = Id.of("answer", i);
                 const at = l.rect(answers[i]);
-                if (if (ch[1] == .replace) defaultButton(u, id, at, ch[0], true) else u.button(id, at, ch[0], .{})) {
+                if (u.button(id, at, ch[0], .{ .default = ch[1] == .replace })) {
                     j.reply(ch[1], jp.for_all);
                     if (p.surface) |s| s.redraw();
                 }
