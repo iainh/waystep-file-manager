@@ -29,6 +29,7 @@ const View = state_mod.View;
 const ops = @import("ops.zig");
 const menu = toolkit.menu;
 const mime_mod = @import("mime.zig");
+const apps_mod = @import("apps.zig");
 const panels = @import("panels.zig");
 const grid_mod = @import("grid.zig");
 const wrap = @import("wrap.zig");
@@ -2172,19 +2173,26 @@ pub const FolderWindow = struct {
             items.append(a, sep) catch {};
         };
         items.append(a, .{ .label = "Open", .key = "Ctrl+O", .id = cmd(.open) }) catch {};
-        if (sole) |e| if (!e.isDir() and e.target == null and !trash and !f.disks) {
+        // Folders too: editors, terminals and other file managers open
+        // inode/directory.
+        if (sole) |e| if (e.target == null and !trash and !f.disks) {
             const m = e.mime orelse mime_mod.unknown;
             const list = app.apps.forMime(&app.db, m);
             defer gpa.free(list);
             var with: std.ArrayList(menu.Item) = .empty;
             var defaults: std.ArrayList(menu.Item) = .empty;
+            // Open opens a folder here whatever its default is, so a
+            // folder's menu has no default to mark or make.
+            const dir = e.isDir();
             for (list, 0..) |ap, i| {
                 const icon = if (ap.icon) |nm| app.appIcon(nm) else null;
-                with.append(a, .{ .label = ap.name, .id = cmd(.open_with), .arg = ap.id, .icon = icon, .key = if (i == 0) "Default" else null }) catch {};
+                // Open is what the file manager would do with it.
+                if (!std.mem.eql(u8, ap.id, apps_mod.self_id))
+                    with.append(a, .{ .label = ap.name, .id = cmd(.open_with), .arg = ap.id, .icon = icon, .key = if (i == 0 and !dir) "Default" else null }) catch {};
                 defaults.append(a, .{ .label = ap.name, .id = cmd(.set_default), .arg = ap.id, .icon = icon, .check = i == 0 }) catch {};
             }
             with.append(a, .{ .label = "Other", .sub = app.otherApps(a) }) catch {};
-            with.append(a, .{ .label = "Make Default", .sub = defaults.items, .enabled = defaults.items.len > 0 }) catch {};
+            if (!dir) with.append(a, .{ .label = "Make Default", .sub = defaults.items, .enabled = defaults.items.len > 0 }) catch {};
             items.append(a, .{ .label = "Open With", .sub = with.items }) catch {};
         };
         // A volume not mounted has nothing to tell until it is.

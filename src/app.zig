@@ -654,8 +654,10 @@ pub const App = struct {
             var sub: std.ArrayList(menu.Item) = .empty;
             while (i < all.len and std.ascii.toUpper(all[i].name[0]) == letter) : (i += 1) {
                 const a = all[i];
+                if (std.mem.eql(u8, a.id, apps_mod.self_id)) continue;
                 sub.append(arena, .{ .label = a.name, .id = cmd(.open_with), .arg = a.id, .icon = if (a.icon) |n| app.appIcon(n) else null }) catch {};
             }
+            if (sub.items.len == 0) continue;
             const label = arena.dupe(u8, &.{letter}) catch continue;
             groups.append(arena, .{ .label = label, .sub = sub.items }) catch {};
         }

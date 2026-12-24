@@ -14,6 +14,10 @@ const mime_mod = @import("mime.zig");
 const gpa = std.heap.c_allocator;
 const log = std.log.scoped(.apps);
 
+/// The file manager's own desktop file ID. Open With leaves it out, as
+/// Open is what it does.
+pub const self_id = "waystep-file-manager.desktop";
+
 pub const App = struct {
     /// The desktop file ID, such as "org.gnome.eog.desktop".
     id: []const u8,
